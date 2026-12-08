@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mkdesktop"
+version = "0.1.0"
+description = "Simple Linux CLI tool to create XDG desktop entries with DE detection, runtime probing, and icon discovery"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+mkdesktop = "mkdesktop.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mkdesktop*"]

@@ -1,0 +1,243 @@
+"""Unit and integration tests for mkdesktop."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from mkdesktop.cli import main
+from mkdesktop.de import detect_desktop_environment
+from mkdesktop.entry import (
+    DesktopEntrySpec,
+    format_exec_line,
+    install_desktop_entry,
+    remove_desktop_entry,
+    render_desktop_entry,
+)
+from mkdesktop.icons import (
+    IconCandidate,
+    crawl_root_icons,
+    discover_system_icons,
+    guess_icons,
+    read_png_dimensions,
+)
+from mkdesktop.runtime import CandidateName, detect_binary_root, inspect_binary
+
+
+def _make_png(path: Path, width: int, height: int) -> None:
+    """Write a minimal valid PNG header (IHDR) with given dimensions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    data = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
+    path.write_bytes(data)
+
+
+def _make_svg(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"></svg>', encoding="utf-8")
+
+
+class DesktopEnvironmentTests(unittest.TestCase):
+    def test_detects_major_desktop_environments(self) -> None:
+        cases = [
+            ({"XDG_CURRENT_DESKTOP": "ubuntu:GNOME", "XDG_SESSION_TYPE": "wayland"}, "gnome", "wayland"),
+            ({"XDG_CURRENT_DESKTOP": "KDE", "XDG_SESSION_TYPE": "wayland"}, "kde", "wayland"),
+            ({"XDG_CURRENT_DESKTOP": "XFCE", "DISPLAY": ":0"}, "xfce", "x11"),
+            ({"XDG_CURRENT_DESKTOP": "X-Cinnamon", "XDG_SESSION_TYPE": "x11"}, "cinnamon", "x11"),
+            ({"XDG_CURRENT_DESKTOP": "Budgie:GNOME", "XDG_SESSION_TYPE": "x11"}, "budgie", "x11"),
+            ({"XDG_CURRENT_DESKTOP": "Hyprland", "WAYLAND_DISPLAY": "wayland-1"}, "hyprland", "wayland"),
+            ({"XDG_CURRENT_DESKTOP": "sway", "WAYLAND_DISPLAY": "wayland-1"}, "sway", "wayland"),
+            ({}, "unknown", "unknown"),
+        ]
+        for env, expected_family, expected_session in cases:
+            with mock.patch("mkdesktop.de.detect_icon_theme", return_value=None):
+                de = detect_desktop_environment(env, allow_proc_fallback=False)
+            self.assertEqual(de.family, expected_family)
+            self.assertEqual(de.session_type, expected_session)
+
+
+class BinaryRootAndRuntimeTests(unittest.TestCase):
+    def test_detect_binary_root_with_manifest_and_build_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "my_rust_app"
+            bin_path = proj / "target" / "release" / "my_rust_app"
+            bin_path.parent.mkdir(parents=True)
+            (proj / "Cargo.toml").write_text('[package]\nname = "aurora-editor"\n', encoding="utf-8")
+            bin_path.write_text("#!/bin/sh\necho hi\n", encoding="utf-8")
+            bin_path.chmod(0o755)
+
+            root = detect_binary_root(bin_path, bin_path.resolve())
+            self.assertEqual(root, proj.resolve())
+
+            insp = inspect_binary(str(bin_path))
+            self.assertEqual(insp.root_dir, proj.resolve())
+            self.assertIn("aurora-editor", insp.project_names)
+
+    def test_system_bin_does_not_crawl_usr(self) -> None:
+        root = detect_binary_root(Path("/usr/bin/ls"), Path("/usr/bin/ls"))
+        self.assertIsNone(root)
+
+    def test_runtime_probe_captures_live_comm_and_banner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "launcher_proj"
+            proj.mkdir()
+            script = proj / "rawbin"
+            # Python script sets its process comm via ctypes prctl(PR_SET_NAME=15) if possible, or sleeps briefly
+            script.write_text(
+                "#!/usr/bin/env python3\n"
+                "import ctypes, time\n"
+                "try:\n"
+                "    libc = ctypes.CDLL('libc.so.6')\n"
+                "    libc.prctl(15, b'nebula-viewer', 0, 0, 0)\n"
+                "except Exception:\n"
+                "    pass\n"
+                "time.sleep(0.8)\n",
+                encoding="utf-8",
+            )
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+            insp = inspect_binary(str(script), probe=True, probe_timeout=1.5)
+            self.assertTrue(insp.probed)
+            self.assertTrue(insp.runtime_comms)
+            # Runtime comm should appear before binary stem, and generic interpreters like env/python3 filtered out
+            cands = [c.value for c in insp.candidate_names()]
+            self.assertIn("rawbin", cands)
+            self.assertNotIn("env", cands)
+            self.assertNotIn("python3", cands)
+            self.assertEqual(cands[0], insp.runtime_comms[0])
+
+
+class IconCrawlAndGuessTests(unittest.TestCase):
+    def test_png_dimensions_and_root_crawl_with_runtime_guess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "myproj"
+            (root / ".git").mkdir(parents=True)
+            (root / "node_modules" / "ignored").mkdir(parents=True)
+            _make_png(root / "node_modules" / "ignored" / "nebula.png", 256, 256)
+            _make_png(root / "assets" / "icons" / "nebula-viewer.png", 128, 128)
+            _make_svg(root / "assets" / "icons" / "nebula-viewer.svg")
+            _make_png(root / "assets" / "icons" / "nebula-viewer-symbolic.png", 16, 16)
+            _make_png(root / "misc" / "rawbin.png", 32, 32)
+
+            self.assertEqual(
+                read_png_dimensions(root / "assets" / "icons" / "nebula-viewer.png"),
+                (128, 128),
+            )
+
+            crawled = crawl_root_icons(root)
+            crawled_paths = {c.path for c in crawled}
+            self.assertIn(root / "assets" / "icons" / "nebula-viewer.svg", crawled_paths)
+            self.assertNotIn(root / "node_modules" / "ignored" / "nebula.png", crawled_paths)
+
+            # Runtime name 'nebula-viewer' (weight 0.94) should beat binary stem 'rawbin' (0.72),
+            # and SVG should beat PNG/symbolic.
+            candidates = [
+                CandidateName("nebula-viewer", "runtime:comm", 0.94),
+                CandidateName("rawbin", "binary:stem", 0.72),
+            ]
+            matches = guess_icons(candidates, crawled)
+            self.assertTrue(matches)
+            self.assertEqual(matches[0].icon.path, root / "assets" / "icons" / "nebula-viewer.svg")
+
+    def test_system_icon_discovery_from_xdg_data_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg_home = Path(tmp) / "data"
+            icon_path = xdg_home / "icons" / "hicolor" / "256x256" / "apps" / "starforge.png"
+            _make_png(icon_path, 256, 256)
+
+            env = {"XDG_DATA_HOME": str(xdg_home), "XDG_DATA_DIRS": str(xdg_home)}
+            icons = discover_system_icons(active_theme="hicolor", env=env)
+            matches = guess_icons(
+                [CandidateName("org.example.StarForge", "runtime:app_id", 1.0)],
+                icons,
+                active_theme="hicolor",
+            )
+            self.assertTrue(matches)
+            self.assertEqual(matches[0].icon.path, icon_path)
+
+
+class EntryRenderAndCliTests(unittest.TestCase):
+    def test_exec_quoting_and_render(self) -> None:
+        exec_line = format_exec_line(Path("/opt/My App/run me"), ["--flag", "%F"])
+        self.assertEqual(exec_line, '"/opt/My App/run me" --flag %F')
+
+        spec = DesktopEntrySpec(
+            name="Aurora Editor",
+            exec_path=Path("/opt/My App/run me"),
+            exec_args=["%F"],
+            icon="aurora-editor",
+            comment="Fast editor",
+            startup_wm_class="AuroraEditor",
+            categories=["Development", "TextEditor"],
+        )
+        rendered = render_desktop_entry(spec)
+        self.assertIn("Type=Application\n", rendered)
+        self.assertIn("StartupWMClass=AuroraEditor\n", rendered)
+        self.assertIn("Categories=Development;TextEditor;\n", rendered)
+
+    def test_cli_create_inspect_and_remove_in_isolated_xdg(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            bin_dir = root / "build"
+            bin_dir.mkdir(parents=True)
+            binary = bin_dir / "demo-runner"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "import ctypes, time\n"
+                "try:\n"
+                "    ctypes.CDLL('libc.so.6').prctl(15, b'photon-app', 0, 0, 0)\n"
+                "except Exception:\n"
+                "    pass\n"
+                "time.sleep(0.6)\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            _make_svg(root / "icons" / "photon-app.svg")
+
+            xdg_home = Path(tmp) / "xdg_data"
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_DATA_HOME": str(xdg_home),
+                    "XDG_CURRENT_DESKTOP": "GNOME",
+                    "XDG_SESSION_TYPE": "wayland",
+                },
+            ):
+                # Inspect JSON
+                rc = main(["inspect", str(binary), "--probe", "--no-system-icons", "--json"])
+                self.assertEqual(rc, 0)
+
+                # Create entry
+                rc = main([
+                    "create",
+                    str(binary),
+                    "--probe",
+                    "--no-system-icons",
+                    "--categories",
+                    "Utility",
+                    "--overwrite",
+                ])
+                self.assertEqual(rc, 0)
+
+                desktop_file = xdg_home / "applications" / "demo-runner.desktop"
+                installed_icon = xdg_home / "icons" / "hicolor" / "scalable" / "apps" / "demo-runner.svg"
+                self.assertTrue(desktop_file.is_file())
+                self.assertTrue(installed_icon.is_file())
+                content = desktop_file.read_text(encoding="utf-8")
+                self.assertIn("Icon=demo-runner\n", content)
+                self.assertIn(f"Exec={binary}\n", content)
+
+                # Remove entry
+                rc = main(["remove", "demo-runner"])
+                self.assertEqual(rc, 0)
+                self.assertFalse(desktop_file.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
