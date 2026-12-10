@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
@@ -17,6 +19,7 @@ from .de import (
 )
 from .entry import (
     DesktopEntrySpec,
+    InstallResult,
     install_desktop_entry,
     remove_desktop_entry,
     slugify_desktop_id,
@@ -29,9 +32,19 @@ from .icons import (
     guess_icons,
     read_png_dimensions,
 )
-from .runtime import BinaryInspection, inspect_binary
+from .runtime import BinaryInspection, CandidateName, inspect_binary
+from .webapp import (
+    detect_browser,
+    fetch_url_favicon,
+    is_url,
+    launchers_dir,
+    parse_webapp_command,
+    suggest_webapp_name,
+    url_candidate_names,
+    write_webapp_launcher,
+)
 
-_KNOWN_SUBCOMMANDS = {"create", "inspect", "env", "remove"}
+_KNOWN_SUBCOMMANDS = {"create", "webapp", "inspect", "env", "remove"}
 
 
 def _split_list_arg(raw: str | None) -> list[str]:
@@ -191,7 +204,134 @@ def _handle_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_icon_selection(
+    explicit_icon: str | None,
+    matches: list[IconMatch],
+    *,
+    interactive: bool = False,
+) -> tuple[str | None, Path | None, tuple[int, int] | None]:
+    """Resolve icon value, optional local source path, and dimensions from explicit arg or matches."""
+    chosen_icon_value: str | None = explicit_icon
+    source_icon_path: Path | None = None
+    source_icon_dims: tuple[int, int] | None = None
+
+    if chosen_icon_value:
+        p = Path(chosen_icon_value).expanduser()
+        if p.is_file():
+            source_icon_path = p.resolve()
+            chosen_icon_value = str(source_icon_path)
+            if source_icon_path.suffix.lower() == ".png":
+                source_icon_dims = read_png_dimensions(source_icon_path)
+        return chosen_icon_value, source_icon_path, source_icon_dims
+
+    if not matches:
+        return None, None, None
+
+    selected_match: IconMatch | None = matches[0]
+    if interactive:
+        print("\nDiscovered Icon Candidates:")
+        for idx, m in enumerate(matches[:5], start=1):
+            print(f"  {idx}. {m.icon.path} [score={m.score:.1f}, {m.reason}]")
+        raw_pick = _prompt_choice("Pick icon number, enter path/name, or 'none'", "1")
+        if raw_pick.lower() == "none":
+            selected_match = None
+        elif raw_pick.isdigit() and 1 <= int(raw_pick) <= min(5, len(matches)):
+            selected_match = matches[int(raw_pick) - 1]
+        elif raw_pick != "1":
+            selected_match = None
+            p = Path(raw_pick).expanduser()
+            if p.is_file():
+                source_icon_path = p.resolve()
+                chosen_icon_value = str(source_icon_path)
+                if source_icon_path.suffix.lower() == ".png":
+                    source_icon_dims = read_png_dimensions(source_icon_path)
+            else:
+                chosen_icon_value = raw_pick
+
+    if selected_match is not None and chosen_icon_value is None:
+        if selected_match.icon.origin == "root":
+            source_icon_path = selected_match.icon.path
+            source_icon_dims = selected_match.icon.dimensions
+            chosen_icon_value = str(source_icon_path)
+        elif selected_match.icon.theme and selected_match.icon.theme not in {"pixmaps"}:
+            chosen_icon_value = selected_match.icon.stem
+        else:
+            chosen_icon_value = str(selected_match.icon.path)
+
+    return chosen_icon_value, source_icon_path, source_icon_dims
+
+
+def _print_install_summary(
+    de: DesktopEnvironment,
+    result: InstallResult,
+    chosen_icon_value: str | None,
+    *,
+    dry_run: bool = False,
+    verbose: bool = False,
+    extra_lines: list[tuple[str, str]] | None = None,
+) -> None:
+    print(f"Detected DE      : {de.family} ({de.session_type})")
+    print(f"Desktop Entry    : {result.desktop_file}")
+    for label, val in extra_lines or []:
+        print(f"{label:<16} : {val}")
+    if result.installed_icon_path:
+        print(f"Installed Icon   : {result.installed_icon_path}")
+    elif chosen_icon_value:
+        print(f"Icon             : {chosen_icon_value}")
+    else:
+        print("Icon             : (none matched)")
+    if result.desktop_shortcut_path:
+        print(f"Desktop Shortcut : {result.desktop_shortcut_path}")
+    print(f"Validation       : {'passed' if result.valid else 'FAILED'}")
+    for msg in result.validation_messages:
+        print(f"  {msg}")
+    for act in result.post_install_actions:
+        print(f"Action           : {act}")
+
+    if dry_run or verbose:
+        print("\n--- Generated .desktop ---")
+        print(result.content, end="")
+
+
 def _handle_create(args: argparse.Namespace) -> int:
+    expanded_target = Path(os.path.expanduser(args.binary))
+    if not expanded_target.exists() and (is_url(args.binary) or any(ch.isspace() for ch in args.binary.strip())):
+        # Seamlessly handle command strings (e.g. "npx @deepseek-ai/dsh web") or URLs passed to create/shorthand
+        webapp_ns = argparse.Namespace(
+            target=args.binary,
+            command=None,
+            url=None,
+            mode="terminal" if args.terminal is True else "auto",
+            browser="auto",
+            startup_timeout=25.0,
+            fetch_icon=False,
+            name=args.name,
+            id=args.id,
+            comment=args.comment,
+            generic_name=args.generic_name,
+            icon=args.icon,
+            root=args.root,
+            no_root_crawl=args.no_root_crawl,
+            no_system_icons=args.no_system_icons,
+            no_icon_install=args.no_icon_install,
+            terminal=args.terminal,
+            working_dir=args.working_dir,
+            categories=args.categories,
+            keywords=args.keywords,
+            wm_class=args.wm_class,
+            only_show_in=args.only_show_in,
+            not_show_in=args.not_show_in,
+            no_display=args.no_display,
+            scope=args.scope,
+            desktop_shortcut=args.desktop_shortcut,
+            xdg_menu=args.xdg_menu,
+            interactive=args.interactive,
+            overwrite=args.overwrite,
+            dry_run=args.dry_run,
+            verbose=args.verbose,
+        )
+        return _handle_webapp(webapp_ns)
+
     de = detect_desktop_environment()
     root_override = Path(args.root) if args.root else None
 
@@ -226,49 +366,11 @@ def _handle_create(args: argparse.Namespace) -> int:
     if args.interactive and not args.name:
         name = _prompt_choice("Application Name", name)
 
-    chosen_icon_value: str | None = args.icon
-    source_icon_path: Path | None = None
-    source_icon_dims: tuple[int, int] | None = None
-
-    if chosen_icon_value:
-        p = Path(chosen_icon_value).expanduser()
-        if p.is_file():
-            source_icon_path = p.resolve()
-            chosen_icon_value = str(source_icon_path)
-            if source_icon_path.suffix.lower() == ".png":
-                source_icon_dims = read_png_dimensions(source_icon_path)
-    elif matches:
-        selected_match = matches[0]
-        if args.interactive:
-            print("\nDiscovered Icon Candidates:")
-            for idx, m in enumerate(matches[:5], start=1):
-                print(f"  {idx}. {m.icon.path} [score={m.score:.1f}, {m.reason}]")
-            raw_pick = _prompt_choice("Pick icon number, enter path/name, or 'none'", "1")
-            if raw_pick.lower() == "none":
-                selected_match = None  # type: ignore[assignment]
-            elif raw_pick.isdigit() and 1 <= int(raw_pick) <= min(5, len(matches)):
-                selected_match = matches[int(raw_pick) - 1]
-            elif raw_pick != "1":
-                selected_match = None  # type: ignore[assignment]
-                p = Path(raw_pick).expanduser()
-                if p.is_file():
-                    source_icon_path = p.resolve()
-                    chosen_icon_value = str(source_icon_path)
-                else:
-                    chosen_icon_value = raw_pick
-
-        if selected_match is not None and chosen_icon_value is None:
-            if selected_match.icon.origin == "root":
-                source_icon_path = selected_match.icon.path
-                source_icon_dims = selected_match.icon.dimensions
-                chosen_icon_value = str(source_icon_path)
-            else:
-                # For system-theme icons in standard themes, theme icon stem works cleanly;
-                # if outside standard theme dirs or custom path, use stem if in hicolor/active theme.
-                if selected_match.icon.theme and selected_match.icon.theme not in {"pixmaps"}:
-                    chosen_icon_value = selected_match.icon.stem
-                else:
-                    chosen_icon_value = str(selected_match.icon.path)
+    chosen_icon_value, source_icon_path, source_icon_dims = _resolve_icon_selection(
+        args.icon,
+        matches,
+        interactive=args.interactive,
+    )
 
     if args.terminal is not None:
         terminal = args.terminal
@@ -328,26 +430,206 @@ def _handle_create(args: argparse.Namespace) -> int:
         install_icon_to_theme=install_to_theme,
     )
 
-    print(f"Detected DE      : {de.family} ({de.session_type})")
-    print(f"Desktop Entry    : {result.desktop_file}")
-    if result.installed_icon_path:
-        print(f"Installed Icon   : {result.installed_icon_path}")
-    elif chosen_icon_value:
-        print(f"Icon             : {chosen_icon_value}")
-    else:
-        print("Icon             : (none matched)")
-    if result.desktop_shortcut_path:
-        print(f"Desktop Shortcut : {result.desktop_shortcut_path}")
-    print(f"Validation       : {'passed' if result.valid else 'FAILED'}")
-    for msg in result.validation_messages:
-        print(f"  {msg}")
-    for act in result.post_install_actions:
-        print(f"Action           : {act}")
+    _print_install_summary(
+        de,
+        result,
+        chosen_icon_value,
+        dry_run=args.dry_run,
+        verbose=args.verbose,
+    )
+    return 0 if result.valid else 1
 
-    if args.dry_run or args.verbose:
-        print("\n--- Generated .desktop ---")
-        print(result.content, end="")
 
+def _handle_webapp(args: argparse.Namespace) -> int:
+    url = args.url
+    command = args.command
+    if args.target:
+        if is_url(args.target):
+            if url:
+                raise ValueError("Specify URL either positionally or via --url, not both")
+            url = args.target
+        else:
+            if command:
+                raise ValueError("Specify command either positionally or via --command, not both")
+            command = args.target
+
+    if not url and not command:
+        raise ValueError("Provide a webapp URL, a command (e.g. 'npx @deepseek-ai/dsh web'), or --url / --command")
+
+    de = detect_desktop_environment()
+    working_dir = Path(args.working_dir).expanduser().resolve() if args.working_dir else None
+    cmd_info = parse_webapp_command(command, working_dir=working_dir) if command else None
+
+    if cmd_info and cmd_info.resolved_bin is None:
+        print(
+            f"Warning: '{cmd_info.launcher_bin}' was not found in PATH or standard user toolchains; "
+            "the generated launcher will resolve it at runtime.",
+            file=sys.stderr,
+        )
+
+    mode = args.mode
+    if mode == "auto":
+        if command and args.terminal is True:
+            mode = "terminal"
+        elif command:
+            mode = "app"
+        else:
+            mode = "url"
+    elif args.terminal is True and command:
+        mode = "terminal"
+
+    browser = None
+    if mode == "browser":
+        browser = detect_browser("xdg-open")
+    elif mode in {"app", "url"}:
+        browser = detect_browser(args.browser)
+
+    name = args.name or suggest_webapp_name(url=url, cmd_info=cmd_info)
+    if args.interactive and not args.name:
+        name = _prompt_choice("WebApp Name", name)
+
+    entry_id = slugify_desktop_id(args.id or name)
+
+    # Gather icon candidates from command package tokens, URL domain, explicit name/id, and root/system crawl
+    candidates: list[CandidateName] = []
+    if cmd_info:
+        candidates.extend(cmd_info.candidate_tokens)
+    if url:
+        candidates.extend(url_candidate_names(url))
+    if args.name:
+        candidates.append(CandidateName(args.name, "arg:name", 0.90))
+    if args.id:
+        candidates.append(CandidateName(args.id, "arg:id", 0.88))
+    if not url:
+        candidates.append(CandidateName("applications-internet", "fallback:web", 0.25))
+        candidates.append(CandidateName("web-browser", "fallback:web", 0.20))
+
+    matches: list[IconMatch] = []
+    fetched_tmp_dir: tempfile.TemporaryDirectory[str] | None = None
+    chosen_icon_value: str | None = args.icon
+    source_icon_path: Path | None = None
+    source_icon_dims: tuple[int, int] | None = None
+
+    if not chosen_icon_value:
+        icons: list[IconCandidate] = []
+        crawl_roots: list[Path] = []
+        if not args.no_root_crawl:
+            if args.root:
+                crawl_roots.append(Path(args.root).expanduser().resolve())
+            if working_dir and working_dir not in crawl_roots:
+                crawl_roots.append(working_dir)
+            if cmd_info and cmd_info.package_dir and cmd_info.package_dir not in crawl_roots:
+                crawl_roots.append(cmd_info.package_dir)
+        for croot in crawl_roots:
+            icons.extend(crawl_root_icons(croot))
+        if not args.no_system_icons:
+            icons.extend(discover_system_icons(active_theme=de.icon_theme))
+        matches = guess_icons(candidates, icons, active_theme=de.icon_theme, limit=10)
+
+        if args.fetch_icon and url and not args.dry_run:
+            fetched_tmp_dir = tempfile.TemporaryDirectory(prefix="mkdesktop_icon_")
+            fetched = fetch_url_favicon(url, Path(fetched_tmp_dir.name), entry_id)
+            if fetched:
+                source_icon_path, source_icon_dims = fetched
+                chosen_icon_value = str(source_icon_path)
+
+    if chosen_icon_value is None:
+        chosen_icon_value, source_icon_path, source_icon_dims = _resolve_icon_selection(
+            args.icon,
+            matches,
+            interactive=args.interactive,
+        )
+
+    wm_class = args.wm_class
+    if not wm_class and browser and browser.supports_app_flag and de.is_x11:
+        wm_class = entry_id
+
+    extra_lines: list[tuple[str, str]] = [("WebApp Mode", mode)]
+    if browser:
+        extra_lines.append(("Browser", browser.display_name))
+    if cmd_info:
+        extra_lines.append(("Command", cmd_info.raw_command))
+    if url:
+        extra_lines.append(("URL", url))
+
+    try:
+        if cmd_info:
+            if args.dry_run:
+                launcher_path = launchers_dir(scope=args.scope) / f"{entry_id}.py"
+            else:
+                launcher_path = write_webapp_launcher(
+                    entry_id=entry_id,
+                    cmd_argv=cmd_info.argv,
+                    mode=mode,
+                    browser=browser,
+                    scope=args.scope,
+                    explicit_url=url,
+                    working_dir=working_dir,
+                    extra_path_dirs=cmd_info.extra_path_dirs,
+                    wm_class=wm_class,
+                    startup_timeout=args.startup_timeout,
+                )
+            extra_lines.append(("Launcher", str(launcher_path)))
+            exec_path = launcher_path
+            exec_args: list[str] = []
+            terminal = mode == "terminal"
+        else:
+            assert url is not None and browser is not None
+            launch_argv = browser.launch_command(url, wm_class=wm_class)
+            exec_path = Path(launch_argv[0])
+            exec_args = launch_argv[1:]
+            terminal = False
+
+        comment = args.comment or (cmd_info.package_description if cmd_info else None) or (
+            f"Launch {name} webapp"
+        )
+        categories = _split_list_arg(args.categories) or ["Network"]
+        keywords = _split_list_arg(args.keywords)
+
+        spec = DesktopEntrySpec(
+            name=name,
+            exec_path=exec_path,
+            exec_args=exec_args,
+            icon=chosen_icon_value,
+            comment=comment,
+            generic_name=args.generic_name or "Web Application",
+            working_dir=working_dir if not cmd_info else None,
+            terminal=terminal,
+            categories=categories,
+            keywords=keywords,
+            startup_notify=not terminal,
+            startup_wm_class=wm_class,
+            only_show_in=_split_list_arg(args.only_show_in),
+            not_show_in=_split_list_arg(args.not_show_in),
+            no_display=args.no_display,
+        )
+
+        install_to_theme = (not args.no_icon_install) and (source_icon_path is not None)
+        result = install_desktop_entry(
+            spec,
+            de,
+            desktop_id=entry_id,
+            scope=args.scope,
+            overwrite=args.overwrite,
+            dry_run=args.dry_run,
+            create_desktop_shortcut=args.desktop_shortcut,
+            use_xdg_desktop_menu=args.xdg_menu,
+            source_icon_path=source_icon_path,
+            source_icon_dimensions=source_icon_dims,
+            install_icon_to_theme=install_to_theme,
+        )
+    finally:
+        if fetched_tmp_dir is not None:
+            fetched_tmp_dir.cleanup()
+
+    _print_install_summary(
+        de,
+        result,
+        chosen_icon_value,
+        dry_run=args.dry_run,
+        verbose=args.verbose,
+        extra_lines=extra_lines,
+    )
     return 0 if result.valid else 1
 
 
@@ -388,7 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
     term_group.add_argument("--no-terminal", dest="terminal", action="store_false", help="Set Terminal=false")
     p_create.add_argument("--exec-args", help="Extra arguments for Exec= (e.g. '%%F')")
     p_create.add_argument("--working-dir", help="Set Path= working directory")
-    p_create.add_argument("--categories", default="Utility", help="Semicolon/comma-separated XDG Categories (default: Utility)")
+    p_create.add_argument("--categories", default=None, help="Semicolon/comma-separated XDG Categories (default: Utility)")
     p_create.add_argument("--keywords", help="Semicolon/comma-separated Keywords")
     p_create.add_argument("--mime-types", help="Semicolon/comma-separated MimeTypes")
     p_create.add_argument("--wm-class", help="Explicit StartupWMClass value")
@@ -403,6 +685,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--dry-run", action="store_true", help="Print generated .desktop entry without writing files")
     p_create.add_argument("-v", "--verbose", action="store_true", help="Print full generated .desktop content")
     p_create.set_defaults(func=_handle_create)
+
+    # webapp
+    p_web = sub.add_parser("webapp", help="Create a .desktop entry for a URL or command-launched webapp")
+    p_web.add_argument("target", nargs="?", help="WebApp URL (https://...) or command string (e.g. 'npx @deepseek-ai/dsh web')")
+    p_web.add_argument("-c", "--command", help="Command to launch the webapp server (e.g. 'npx @deepseek-ai/dsh web')")
+    p_web.add_argument("-u", "--url", help="Explicit URL to open (auto-detected from command stdout if omitted)")
+    p_web.add_argument("--mode", choices=("auto", "app", "browser", "terminal", "url"), default="auto", help="Launch mode (default: auto)")
+    p_web.add_argument("--browser", default="auto", help="Browser to use in app/url mode (auto, chrome, chromium, brave, edge, firefox, xdg-open, or path)")
+    p_web.add_argument("--startup-timeout", type=float, default=25.0, help="Seconds to wait for command-launched server URL/port (default: 25.0)")
+    p_web.add_argument("--fetch-icon", action="store_true", help="Fetch favicon/apple-touch-icon from --url if no local/system icon matches")
+    p_web.add_argument("--name", help="Display Name= in the desktop entry")
+    p_web.add_argument("--id", help="Desktop file ID/basename (without .desktop)")
+    p_web.add_argument("--comment", help="Short Comment= description")
+    p_web.add_argument("--generic-name", help="GenericName= (default: Web Application)")
+    p_web.add_argument("--icon", help="Explicit icon name or path (skips auto-guessing)")
+    p_web.add_argument("--root", help="Root folder to crawl for local icons")
+    p_web.add_argument("--no-root-crawl", action="store_true", help="Disable crawling working/package directory for icons")
+    p_web.add_argument("--no-system-icons", action="store_true", help="Disable scanning system XDG icon themes")
+    p_web.add_argument("--no-icon-install", action="store_true", help="Reference local icon by absolute path instead of installing into hicolor")
+    p_web.add_argument("--terminal", dest="terminal", action="store_true", default=None, help="Run command in terminal (Terminal=true)")
+    p_web.add_argument("--working-dir", help="Working directory for the webapp command")
+    p_web.add_argument("--categories", default="Network", help="Semicolon/comma-separated XDG Categories (default: Network)")
+    p_web.add_argument("--keywords", help="Semicolon/comma-separated Keywords")
+    p_web.add_argument("--wm-class", help="Explicit StartupWMClass value")
+    p_web.add_argument("--only-show-in", help="Semicolon/comma-separated OnlyShowIn DEs")
+    p_web.add_argument("--not-show-in", help="Semicolon/comma-separated NotShowIn DEs")
+    p_web.add_argument("--no-display", action="store_true", help="Set NoDisplay=true")
+    p_web.add_argument("--scope", choices=("user", "system"), default="user", help="Install for current user or system-wide (default: user)")
+    p_web.add_argument("--desktop-shortcut", action="store_true", help="Also create a trusted launcher on ~/Desktop")
+    p_web.add_argument("--xdg-menu", action="store_true", help="Also register via xdg-desktop-menu install --novendor")
+    p_web.add_argument("-i", "--interactive", action="store_true", help="Interactively review/pick icon and fields")
+    p_web.add_argument("-f", "--overwrite", action="store_true", help="Overwrite an existing .desktop file")
+    p_web.add_argument("--dry-run", action="store_true", help="Print generated .desktop entry without writing files")
+    p_web.add_argument("-v", "--verbose", action="store_true", help="Print full generated .desktop content")
+    p_web.set_defaults(func=_handle_webapp)
 
     # inspect
     p_inspect = sub.add_parser("inspect", help="Inspect binary, runtime identity, and top icon guesses")
@@ -442,7 +759,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parsed = parser.parse_args(norm)
     try:
         return parsed.func(parsed)
-    except (FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, PermissionError) as exc:
+    except (FileNotFoundError, FileExistsError, IsADirectoryError, NotADirectoryError, PermissionError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 

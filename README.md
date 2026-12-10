@@ -44,6 +44,18 @@ mkdesktop ./dist/my-app --dry-run
 # Interactive mode with desktop shortcut
 mkdesktop create ./build/my-app --interactive --desktop-shortcut
 
-# Remove a created entry
+# Create a .desktop entry for a command-launched webapp (e.g. DeepSeek Harness)
+mkdesktop webapp "npx @deepseek-ai/dsh web" --name "DeepSeek Harness"
+
+# Or shorthand directly without typing `webapp`
+mkdesktop "npx @deepseek-ai/dsh web" --dry-run
+
+# Create a .desktop entry for a URL webapp (opens in Chrome/Chromium --app mode or default browser)
+mkdesktop webapp https://chat.deepseek.com --name "DeepSeek" --fetch-icon
+
+# Run a command-launched webapp inside a terminal window instead
+mkdesktop webapp "npx @deepseek-ai/dsh web" --mode terminal
+
+# Remove a created entry (and any generated webapp launcher)
 mkdesktop remove my-app
 ```

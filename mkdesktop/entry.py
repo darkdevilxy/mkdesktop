@@ -278,14 +278,21 @@ def install_desktop_entry(
 
 
 def remove_desktop_entry(desktop_id: str, *, scope: str = "user") -> list[Path]:
-    """Remove an installed desktop entry (and matching desktop shortcut if created by mkdesktop)."""
+    """Remove an installed desktop entry, desktop shortcut, and any webapp launcher."""
     entry_id = slugify_desktop_id(desktop_id)
     if entry_id.endswith(".desktop"):
         entry_id = entry_id[:-8]
+    xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+    data_base = (
+        Path("/usr/local/share")
+        if scope == "system"
+        else (Path(xdg_data_home).expanduser() if xdg_data_home else Path.home() / ".local" / "share")
+    )
     removed: list[Path] = []
     for candidate in (
         applications_dir(scope=scope) / f"{entry_id}.desktop",
         user_desktop_dir() / f"{entry_id}.desktop",
+        data_base / "mkdesktop" / "launchers" / f"{entry_id}.py",
     ):
         if candidate.exists() or candidate.is_symlink():
             candidate.unlink()

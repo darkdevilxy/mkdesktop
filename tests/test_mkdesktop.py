@@ -28,6 +28,7 @@ from mkdesktop.icons import (
     read_png_dimensions,
 )
 from mkdesktop.runtime import CandidateName, detect_binary_root, inspect_binary
+from mkdesktop.webapp import BrowserInfo, parse_webapp_command, suggest_webapp_name
 
 
 def _make_png(path: Path, width: int, height: int) -> None:
@@ -237,6 +238,152 @@ class EntryRenderAndCliTests(unittest.TestCase):
                 rc = main(["remove", "demo-runner"])
                 self.assertEqual(rc, 0)
                 self.assertFalse(desktop_file.exists())
+
+
+class WebAppTests(unittest.TestCase):
+    def test_parse_webapp_command_extracts_scoped_npm_identity(self) -> None:
+        info = parse_webapp_command("npx @deepseek-ai/dsh web")
+        self.assertEqual(info.launcher_bin, "npx")
+        self.assertEqual(info.package_scope, "deepseek-ai")
+        self.assertEqual(info.package_name, "dsh")
+        self.assertEqual(info.subcommand, "web")
+        self.assertEqual(suggest_webapp_name(cmd_info=info), "Deepseek Dsh")
+        token_vals = [c.value for c in info.candidate_tokens]
+        self.assertIn("dsh", token_vals)
+        self.assertIn("deepseek", token_vals)
+
+    def test_shorthand_command_string_routes_to_webapp_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg_home = Path(tmp) / "xdg_data"
+            with mock.patch.dict(
+                os.environ,
+                {"XDG_DATA_HOME": str(xdg_home), "XDG_CURRENT_DESKTOP": "GNOME"},
+            ):
+                rc = main(["npx @deepseek-ai/dsh web", "--no-system-icons", "--dry-run"])
+                self.assertEqual(rc, 0)
+
+    def test_url_webapp_uses_chromium_app_flag(self) -> None:
+        fake_chrome = BrowserInfo(
+            kind="chromium",
+            executable="/usr/bin/google-chrome",
+            base_args=[],
+            supports_app_flag=True,
+            display_name="Google Chrome",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg_home = Path(tmp) / "xdg_data"
+            with mock.patch("mkdesktop.cli.detect_browser", return_value=fake_chrome):
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_DATA_HOME": str(xdg_home),
+                        "XDG_CURRENT_DESKTOP": "GNOME",
+                        "XDG_SESSION_TYPE": "x11",
+                    },
+                ):
+                    rc = main([
+                        "webapp",
+                        "https://chat.deepseek.com",
+                        "--name",
+                        "DeepSeek",
+                        "--no-system-icons",
+                    ])
+                    self.assertEqual(rc, 0)
+                    desktop_file = xdg_home / "applications" / "deepseek.desktop"
+                    self.assertTrue(desktop_file.is_file())
+                    content = desktop_file.read_text(encoding="utf-8")
+                    self.assertIn(
+                        "Exec=/usr/bin/google-chrome --app=https://chat.deepseek.com --class=deepseek",
+                        content,
+                    )
+
+    def test_command_webapp_launcher_detects_url_and_cleans_up_on_remove(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            root.mkdir()
+            _make_svg(root / "icons" / "deepseek.svg")
+
+            # Fake server script that binds an ephemeral TCP port, prints its URL, and waits
+            server_script = root / "fake_dsh.py"
+            server_script.write_text(
+                "import socket, sys, time\n"
+                "s = socket.socket()\n"
+                "s.bind(('127.0.0.1', 0))\n"
+                "s.listen(5)\n"
+                "port = s.getsockname()[1]\n"
+                "print(f'Web UI ready at http://127.0.0.1:{port}/app', flush=True)\n"
+                "time.sleep(3)\n"
+                "s.close()\n",
+                encoding="utf-8",
+            )
+
+            # Fake browser binary that records the URL passed to it and exits immediately
+            url_record = root / "opened_url.txt"
+            fake_browser = root / "fake-chrome"
+            fake_browser.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"open({str(url_record)!r}, 'w').write(' '.join(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            fake_browser.chmod(0o755)
+
+            xdg_home = Path(tmp) / "xdg_data"
+            xdg_state = Path(tmp) / "xdg_state"
+            cmd_str = f"{sys.executable} {server_script} web"
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_DATA_HOME": str(xdg_home),
+                    "XDG_STATE_HOME": str(xdg_state),
+                    "XDG_CURRENT_DESKTOP": "GNOME",
+                    "XDG_SESSION_TYPE": "wayland",
+                },
+            ):
+                rc = main([
+                    "webapp",
+                    cmd_str,
+                    "--name",
+                    "DeepSeek Harness",
+                    "--id",
+                    "deepseek-dsh",
+                    "--root",
+                    str(root),
+                    "--browser",
+                    str(fake_browser),
+                    "--no-system-icons",
+                    "--startup-timeout",
+                    "5",
+                ])
+                self.assertEqual(rc, 0)
+
+                desktop_file = xdg_home / "applications" / "deepseek-dsh.desktop"
+                launcher_file = xdg_home / "mkdesktop" / "launchers" / "deepseek-dsh.py"
+                self.assertTrue(desktop_file.is_file())
+                self.assertTrue(launcher_file.is_file())
+                content = desktop_file.read_text(encoding="utf-8")
+                self.assertIn(f"Exec={launcher_file}\n", content)
+                self.assertIn("Icon=deepseek-dsh\n", content)
+
+                # Execute the generated launcher and confirm it catches the server URL and launches browser
+                env = os.environ.copy()
+                env["XDG_STATE_HOME"] = str(xdg_state)
+                res = subprocess.run([str(launcher_file)], env=env, timeout=10, check=False)
+                self.assertEqual(res.returncode, 0)
+                self.assertTrue(url_record.is_file())
+                recorded = url_record.read_text(encoding="utf-8")
+                self.assertIn("--app=http://127.0.0.1:", recorded)
+                self.assertIn("/app", recorded)
+
+                # Remove should clean up desktop entry AND generated launcher
+                rc = main(["remove", "deepseek-dsh"])
+                self.assertEqual(rc, 0)
+                self.assertFalse(desktop_file.exists())
+                self.assertFalse(launcher_file.exists())
 
 
 if __name__ == "__main__":
