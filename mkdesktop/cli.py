@@ -41,6 +41,7 @@ from .webapp import (
     parse_webapp_command,
     suggest_webapp_name,
     url_candidate_names,
+    window_mode_description,
     write_webapp_launcher,
 )
 
@@ -302,7 +303,8 @@ def _handle_create(args: argparse.Namespace) -> int:
             command=None,
             url=None,
             mode="terminal" if args.terminal is True else "auto",
-            browser="auto",
+            browser=getattr(args, "browser", "auto"),
+            browser_profile=getattr(args, "browser_profile", None),
             startup_timeout=25.0,
             fetch_icon=False,
             name=args.name,
@@ -479,10 +481,22 @@ def _handle_webapp(args: argparse.Namespace) -> int:
         mode = "terminal"
 
     browser = None
-    if mode == "browser":
+    browser_profile = getattr(args, "browser_profile", None)
+    if mode == "terminal":
+        if browser_profile:
+            raise ValueError("--browser-profile cannot be used with --mode terminal")
+    elif mode == "browser":
+        if browser_profile:
+            raise ValueError("--browser-profile requires --mode app/url so the webapp can open its own window")
         browser = detect_browser("xdg-open")
     elif mode in {"app", "url"}:
-        browser = detect_browser(args.browser)
+        browser = detect_browser(args.browser, profile=browser_profile)
+        if browser.window_flag is None:
+            print(
+                f"Note: {browser.display_name} cannot open a dedicated window; "
+                "install Chrome/Chromium or Firefox (or pass --browser) for per-webapp windows.",
+                file=sys.stderr,
+            )
 
     name = args.name or suggest_webapp_name(url=url, cmd_info=cmd_info)
     if args.interactive and not args.name:
@@ -547,6 +561,9 @@ def _handle_webapp(args: argparse.Namespace) -> int:
     extra_lines: list[tuple[str, str]] = [("WebApp Mode", mode)]
     if browser:
         extra_lines.append(("Browser", browser.display_name))
+        extra_lines.append(("Window", window_mode_description(browser)))
+    if browser_profile:
+        extra_lines.append(("Browser Profile", browser_profile))
     if cmd_info:
         extra_lines.append(("Command", cmd_info.raw_command))
     if url:
@@ -669,6 +686,8 @@ def build_parser() -> argparse.ArgumentParser:
     term_group.add_argument("--terminal", dest="terminal", action="store_true", default=None, help="Set Terminal=true")
     term_group.add_argument("--no-terminal", dest="terminal", action="store_false", help="Set Terminal=false")
     p_create.add_argument("--exec-args", help="Extra arguments for Exec= (e.g. '%%F')")
+    p_create.add_argument("--browser", default="auto", help="Browser for webapp targets (URL/command): auto, chrome, chromium, firefox, xdg-open, or path")
+    p_create.add_argument("--browser-profile", help="Existing browser profile name or directory for webapp targets")
     p_create.add_argument("--working-dir", help="Set Path= working directory")
     p_create.add_argument("--categories", default=None, help="Semicolon/comma-separated XDG Categories (default: Utility)")
     p_create.add_argument("--keywords", help="Semicolon/comma-separated Keywords")
@@ -693,6 +712,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("-u", "--url", help="Explicit URL to open (auto-detected from command stdout if omitted)")
     p_web.add_argument("--mode", choices=("auto", "app", "browser", "terminal", "url"), default="auto", help="Launch mode (default: auto)")
     p_web.add_argument("--browser", default="auto", help="Browser to use in app/url mode (auto, chrome, chromium, brave, edge, firefox, xdg-open, or path)")
+    p_web.add_argument("--browser-profile", help="Existing browser profile name or directory to reuse (default: browser's default profile)")
     p_web.add_argument("--startup-timeout", type=float, default=25.0, help="Seconds to wait for command-launched server URL/port (default: 25.0)")
     p_web.add_argument("--fetch-icon", action="store_true", help="Fetch favicon/apple-touch-icon from --url if no local/system icon matches")
     p_web.add_argument("--name", help="Display Name= in the desktop entry")

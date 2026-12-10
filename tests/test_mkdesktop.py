@@ -28,7 +28,16 @@ from mkdesktop.icons import (
     read_png_dimensions,
 )
 from mkdesktop.runtime import CandidateName, detect_binary_root, inspect_binary
-from mkdesktop.webapp import BrowserInfo, parse_webapp_command, suggest_webapp_name
+from mkdesktop.webapp import (
+    BrowserInfo,
+    browser_from_desktop_file,
+    browser_profile_args,
+    detect_browser,
+    parse_webapp_command,
+    render_webapp_launcher,
+    suggest_webapp_name,
+    window_mode_description,
+)
 
 
 def _make_png(path: Path, width: int, height: int) -> None:
@@ -384,6 +393,197 @@ class WebAppTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertFalse(desktop_file.exists())
                 self.assertFalse(launcher_file.exists())
+
+
+class BrowserWindowAndProfileTests(unittest.TestCase):
+    def test_chromium_family_opens_dedicated_app_window(self) -> None:
+        chrome = BrowserInfo("chromium", "/usr/bin/google-chrome", [], True, "Google Chrome")
+        self.assertEqual(
+            chrome.launch_command("https://chat.deepseek.com", wm_class="deepseek"),
+            ["/usr/bin/google-chrome", "--app=https://chat.deepseek.com", "--class=deepseek"],
+        )
+
+        flatpak = BrowserInfo(
+            "flatpak-chromium",
+            "/usr/bin/flatpak",
+            ["run", "io.github.ungoogled_software.ungoogled_chromium"],
+            True,
+            "Ungoogled Chromium (Flatpak)",
+        )
+        self.assertEqual(
+            flatpak.launch_command("https://example.com"),
+            [
+                "/usr/bin/flatpak",
+                "run",
+                "io.github.ungoogled_software.ungoogled_chromium",
+                "--app=https://example.com",
+            ],
+        )
+        self.assertEqual(window_mode_description(flatpak), "dedicated app window")
+
+    def test_firefox_opens_dedicated_window_without_isolation(self) -> None:
+        firefox = BrowserInfo("firefox", "/usr/bin/firefox", [], False, "Firefox")
+        command = firefox.launch_command("https://example.com")
+        self.assertEqual(command, ["/usr/bin/firefox", "--new-window", "https://example.com"])
+        self.assertEqual(window_mode_description(firefox), "dedicated browser window")
+        self.assertNotIn("--private-window", command)
+        self.assertNotIn("--user-data-dir", command)
+
+    def test_browser_desktop_entry_parsing_handles_env_wrappers_and_flatpak(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            native = Path(tmp) / "firefox.desktop"
+            native.write_text(
+                "[Desktop Entry]\n"
+                "Name=Firefox\n"
+                "Exec=env BAMF_DESKTOP_FILE_HINT=/x.firefox.desktop /usr/bin/firefox %u\n"
+                "Type=Application\n",
+                encoding="utf-8",
+            )
+            firefox = browser_from_desktop_file(native)
+            self.assertIsNotNone(firefox)
+            assert firefox is not None
+            self.assertEqual(firefox.kind, "firefox")
+            self.assertEqual(firefox.executable, "/usr/bin/firefox")
+            self.assertEqual(firefox.window_flag, "--new-window")
+
+            sandboxed = Path(tmp) / "ungoogled.desktop"
+            sandboxed.write_text(
+                "[Desktop Entry]\n"
+                "Name=Ungoogled Chromium\n"
+                "Exec=/usr/bin/flatpak run --branch=stable --arch=x86_64 --command=/app/bin/chromium "
+                "--file-forwarding io.github.ungoogled_software.ungoogled_chromium @@u %U @@\n"
+                "Type=Application\n",
+                encoding="utf-8",
+            )
+            chromium = browser_from_desktop_file(sandboxed)
+            self.assertIsNotNone(chromium)
+            assert chromium is not None
+            self.assertEqual(chromium.kind, "flatpak-chromium")
+            self.assertTrue(chromium.supports_app_flag)
+            self.assertEqual(
+                chromium.launch_command("https://example.com"),
+                [
+                    "/usr/bin/flatpak",
+                    "run",
+                    "--branch=stable",
+                    "--arch=x86_64",
+                    "--command=/app/bin/chromium",
+                    "--file-forwarding",
+                    "io.github.ungoogled_software.ungoogled_chromium",
+                    "--app=https://example.com",
+                ],
+            )
+
+    def test_default_browser_wins_in_auto_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            apps = Path(tmp) / "applications"
+            apps.mkdir(parents=True)
+            (apps / "org.mozilla.firefox.desktop").write_text(
+                "[Desktop Entry]\nName=Firefox\nExec=firefox %u\nType=Application\n",
+                encoding="utf-8",
+            )
+            env = {
+                "XDG_DATA_HOME": str(Path(tmp) / "data"),
+                "XDG_DATA_DIRS": tmp,
+            }
+            with mock.patch(
+                "mkdesktop.webapp.xdg_default_browser_ids",
+                return_value=["org.mozilla.firefox.desktop"],
+            ), mock.patch(
+                "mkdesktop.webapp.shutil.which",
+                side_effect=lambda name: "/usr/bin/firefox" if name == "firefox" else None,
+            ):
+                info = detect_browser("auto", env=env)
+        self.assertEqual(info.kind, "firefox")
+        self.assertEqual(
+            info.launch_command("https://example.com"),
+            ["/usr/bin/firefox", "--new-window", "https://example.com"],
+        )
+
+    def test_flatpak_browser_alias_uses_existing_sandbox_profile(self) -> None:
+        with mock.patch(
+            "mkdesktop.webapp._installed_flatpaks",
+            return_value={"io.github.ungoogled_software.ungoogled_chromium"},
+        ), mock.patch(
+            "mkdesktop.webapp._find_browser_binary",
+            return_value=None,
+        ), mock.patch(
+            "mkdesktop.webapp.shutil.which",
+            side_effect=lambda name: "/usr/bin/flatpak" if name == "flatpak" else None,
+        ):
+            info = detect_browser(
+                "ungoogled",
+                env={"XDG_DATA_HOME": "/nonexistent", "XDG_DATA_DIRS": "/nonexistent"},
+            )
+        self.assertEqual(info.kind, "flatpak-chromium")
+        self.assertTrue(info.supports_app_flag)
+        self.assertIn("io.github.ungoogled_software.ungoogled_chromium", info.base_args)
+
+    def test_profile_selection_uses_existing_browser_profiles(self) -> None:
+        firefox = BrowserInfo("firefox", "/usr/bin/firefox", [], False, "Firefox")
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_dir = Path(tmp) / "my-profile"
+            profile_dir.mkdir()
+            self.assertEqual(
+                browser_profile_args(firefox, str(profile_dir)),
+                ["--profile", str(profile_dir.resolve())],
+            )
+
+        with mock.patch("mkdesktop.webapp.discover_firefox_profiles", return_value={"work": Path("/x")}):
+            self.assertEqual(browser_profile_args(firefox, "work"), ["-P", "work"])
+            with self.assertRaises(FileNotFoundError):
+                browser_profile_args(firefox, "missing")
+
+        chrome = BrowserInfo("chromium", "/usr/bin/chromium", [], True, "Chromium")
+        with mock.patch("mkdesktop.webapp.discover_chromium_profiles", return_value={"Default": Path("/x")}):
+            self.assertEqual(browser_profile_args(chrome, "Default"), ["--profile-directory=Default"])
+            with self.assertRaises(FileNotFoundError):
+                browser_profile_args(chrome, "Profile 9")
+        self.assertEqual(browser_profile_args(chrome, None), [])
+
+    def test_launcher_embeds_dedicated_window_and_existing_profile(self) -> None:
+        firefox = BrowserInfo("firefox", "/usr/bin/firefox", [], False, "Firefox", ["-P", "work"])
+        script = render_webapp_launcher(
+            entry_id="demo",
+            cmd_argv=["/usr/bin/python3", "-c", "print('http://127.0.0.1:1234/')"],
+            mode="app",
+            browser=firefox,
+        )
+        self.assertIn("BROWSER_PREFIX = ['/usr/bin/firefox', '-P', 'work']", script)
+        self.assertIn("BROWSER_WINDOW_FLAG = '--new-window'", script)
+        self.assertIn("cmd.extend([BROWSER_WINDOW_FLAG, url])", script)
+        self.assertNotIn("--user-data-dir", script)
+        self.assertNotIn("--private-window", script)
+
+    def test_webapp_cli_forwards_existing_browser_profile(self) -> None:
+        firefox = BrowserInfo("firefox", "/usr/bin/firefox", [], False, "Firefox", ["-P", "work"])
+        with tempfile.TemporaryDirectory() as tmp:
+            xdg_home = Path(tmp) / "xdg_data"
+            with mock.patch("mkdesktop.cli.detect_browser", return_value=firefox) as detect:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "XDG_DATA_HOME": str(xdg_home),
+                        "XDG_CURRENT_DESKTOP": "GNOME",
+                        "XDG_SESSION_TYPE": "x11",
+                    },
+                ):
+                    rc = main([
+                        "webapp",
+                        "https://chat.deepseek.com",
+                        "--name",
+                        "DeepSeek",
+                        "--no-system-icons",
+                        "--browser-profile",
+                        "work",
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(detect.call_args.kwargs.get("profile"), "work")
+            content = (xdg_home / "applications" / "deepseek.desktop").read_text(encoding="utf-8")
+            self.assertIn(
+                "Exec=/usr/bin/firefox -P work --new-window https://chat.deepseek.com",
+                content,
+            )
 
 
 if __name__ == "__main__":

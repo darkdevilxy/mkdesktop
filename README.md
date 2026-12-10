@@ -13,6 +13,10 @@ A lightweight, zero-dependency Python CLI tool for creating Linux `.desktop` ent
 3. **Root-Crawl + System Icon Discovery & Runtime Name Guessing**
    - Recursively crawls from the binary's root folder for `.svg`, `.png`, `.ico`, `.xpm`, and `.webp` icons while scanning system XDG icon themes (`~/.local/share/icons`, `/usr/share/icons`, `/usr/share/pixmaps`).
    - Inspects running instances (`/proc/<pid>/comm`, X11 `WM_CLASS`, Wayland `app_id`) or safely runs a short-lived `--probe` to capture the name exposed by the binary as it runs, then scores and selects the best icon match.
+4. **Dedicated WebApp Windows With Existing Browser Profiles**
+   - Opens each URL/command webapp in its **own window**: Chromium-family browsers use `--app=URL` app windows, while Firefox/GNOME Web use `--new-window`.
+   - Prefers the session's default browser so the webapp reuses the existing profile (cookies, sign-ins, extensions, passwords) instead of a throwaway one.
+   - Detects native, Flatpak (Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Ungoogled Chromium, Firefox), and Snap browsers, and can target a specific existing profile with `--browser-profile`.
 
 ## Installation
 
@@ -50,8 +54,11 @@ mkdesktop webapp "npx @deepseek-ai/dsh web" --name "DeepSeek Harness"
 # Or shorthand directly without typing `webapp`
 mkdesktop "npx @deepseek-ai/dsh web" --dry-run
 
-# Create a .desktop entry for a URL webapp (opens in Chrome/Chromium --app mode or default browser)
+# Create a .desktop entry for a URL webapp (its own app window with Chromium, or a new window otherwise)
 mkdesktop webapp https://chat.deepseek.com --name "DeepSeek" --fetch-icon
+
+# Open the webapp window with an existing browser profile (keeps cookies/sign-ins)
+mkdesktop webapp "npx @deepseek-ai/dsh web" --browser firefox --browser-profile default-release
 
 # Run a command-launched webapp inside a terminal window instead
 mkdesktop webapp "npx @deepseek-ai/dsh web" --mode terminal
@@ -59,3 +66,25 @@ mkdesktop webapp "npx @deepseek-ai/dsh web" --mode terminal
 # Remove a created entry (and any generated webapp launcher)
 mkdesktop remove my-app
 ```
+
+## WebApp Windows & Browser Profiles
+
+`mkdesktop webapp` always tries to give each webapp its **own window** while reusing the
+browser configuration that already exists on the system:
+
+- **Chromium-family browsers** (Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Ungoogled
+  Chromium; native, Flatpak, or Snap) use `--app=URL`, producing a dedicated app window.
+- **Firefox and GNOME Web** use `--new-window URL`, producing a dedicated browser window.
+- The session's **default browser is preferred** so existing cookies, logins, extensions, and
+  passwords are available. No temporary, private, or isolated profile is created.
+- Use `--browser chrome|chromium|brave|edge|firefox|ungoogled|<flatpak-app-id>|<path>` to
+  force a specific browser, and `--browser-profile <name-or-dir>` to pick one of its existing
+  profiles (for example a Firefox profile name or a Chromium profile directory). Omitting it
+  uses the default profile.
+
+If only `xdg-open` is available, the page opens in the existing browser window/tab; install a
+Chromium-family browser or Firefox to get dedicated webapp windows.
+
+For command-launched webapps, the launcher discovers the URL from the command's output and
+opens it itself. Disable the app's own browser auto-open (for example `dsh web --no-open`)
+so it cannot add an extra tab to an existing window.

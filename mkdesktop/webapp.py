@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Mapping
 from urllib.parse import urlparse
@@ -22,12 +22,20 @@ from .runtime import CandidateName
 _CHROMIUM_BROWSERS: list[tuple[str, str]] = [
     ("google-chrome", "Google Chrome"),
     ("google-chrome-stable", "Google Chrome"),
+    ("google-chrome-beta", "Google Chrome Beta"),
+    ("google-chrome-unstable", "Google Chrome Unstable"),
     ("chromium", "Chromium"),
     ("chromium-browser", "Chromium"),
+    ("chromium-freeworld", "Chromium (freeworld)"),
     ("brave-browser", "Brave"),
+    ("brave", "Brave"),
     ("microsoft-edge", "Microsoft Edge"),
+    ("microsoft-edge-stable", "Microsoft Edge"),
     ("vivaldi-stable", "Vivaldi"),
+    ("vivaldi", "Vivaldi"),
     ("opera", "Opera"),
+    ("opera-stable", "Opera"),
+    ("ungoogled-chromium", "Ungoogled Chromium"),
 ]
 
 _FLATPAK_CHROMIUM_APPS: list[tuple[str, str]] = [
@@ -35,7 +43,67 @@ _FLATPAK_CHROMIUM_APPS: list[tuple[str, str]] = [
     ("org.chromium.Chromium", "Chromium (Flatpak)"),
     ("com.brave.Browser", "Brave (Flatpak)"),
     ("com.microsoft.Edge", "Microsoft Edge (Flatpak)"),
+    ("com.vivaldi.Vivaldi", "Vivaldi (Flatpak)"),
+    ("com.opera.Opera", "Opera (Flatpak)"),
+    ("io.github.ungoogled_software.ungoogled_chromium", "Ungoogled Chromium (Flatpak)"),
 ]
+
+_FLATPAK_FIREFOX_APPS: list[tuple[str, str]] = [
+    ("org.mozilla.firefox", "Firefox (Flatpak)"),
+]
+
+_FLATPAK_EPIPHANY_APPS: list[tuple[str, str]] = [
+    ("org.gnome.Epiphany", "GNOME Web (Flatpak)"),
+]
+
+# Friendly --browser values mapped to their Flatpak application IDs.
+_FLATPAK_BROWSER_ALIASES: dict[str, list[str]] = {
+    "chrome": ["com.google.Chrome"],
+    "google-chrome": ["com.google.Chrome"],
+    "chromium": ["org.chromium.Chromium", "io.github.ungoogled_software.ungoogled_chromium"],
+    "ungoogled": ["io.github.ungoogled_software.ungoogled_chromium"],
+    "ungoogled-chromium": ["io.github.ungoogled_software.ungoogled_chromium"],
+    "brave": ["com.brave.Browser"],
+    "edge": ["com.microsoft.Edge"],
+    "microsoft-edge": ["com.microsoft.Edge"],
+    "vivaldi": ["com.vivaldi.Vivaldi"],
+    "opera": ["com.opera.Opera"],
+    "epiphany": ["org.gnome.Epiphany"],
+    "gnome-web": ["org.gnome.Epiphany"],
+}
+
+_EPIPHANY_BROWSERS: list[tuple[str, str]] = [
+    ("epiphany", "GNOME Web"),
+    ("epiphany-browser", "GNOME Web"),
+]
+
+_WINDOWED_BROWSER_KINDS = {
+    "firefox",
+    "flatpak-firefox",
+    "epiphany",
+    "flatpak-epiphany",
+}
+
+_DESKTOP_FIELD_CODES = {"%f", "%F", "%u", "%U", "%i", "%c", "%k", "%d", "%D", "%n", "%N", "%v", "%m"}
+
+_FLATPAK_OPTIONS_WITH_VALUE = {
+    "--branch",
+    "--arch",
+    "--command",
+    "--env",
+    "--filesystem",
+    "--socket",
+    "--share",
+    "--persist",
+    "--device",
+    "--allow",
+    "--disallow",
+    "--runtime",
+    "--sdk",
+    "--metadata",
+    "--app-path",
+    "--variable-prefix",
+}
 
 _COMMAND_RUNNERS = {
     "npx",
@@ -84,23 +152,40 @@ _SUBCOMMAND_NOISE = {
 
 @dataclass(frozen=True)
 class BrowserInfo:
-    """Detected browser command and app-mode capabilities."""
+    """Detected browser command, app-mode capability, and profile selection."""
 
-    kind: str  # "chromium", "flatpak-chromium", "firefox", "xdg-open", "custom"
+    kind: str  # "chromium", "flatpak-chromium", "firefox", "flatpak-firefox", "epiphany", "xdg-open", "custom"
     executable: str
-    base_args: list[str]
-    supports_app_flag: bool
-    display_name: str
+    base_args: list[str] = field(default_factory=list)
+    supports_app_flag: bool = False
+    display_name: str = "Browser"
+    profile_args: list[str] = field(default_factory=list)
+
+    @property
+    def is_chromium(self) -> bool:
+        return self.kind.startswith("chromium") or self.kind == "flatpak-chromium"
+
+    @property
+    def window_flag(self) -> str | None:
+        """Return the flag that forces a dedicated window, if the browser supports one."""
+        if self.supports_app_flag:
+            return "--app"
+        if self.kind in _WINDOWED_BROWSER_KINDS:
+            return "--new-window"
+        return None
 
     def launch_command(self, url: str, *, wm_class: str | None = None) -> list[str]:
-        cmd = [self.executable, *self.base_args]
+        """Build a command that opens *url* in its own window using the existing profile."""
+        cmd = [self.executable, *self.base_args, *self.profile_args]
         if self.supports_app_flag:
+            # Chromium app windows are independent windows that reuse the signed-in profile.
             cmd.append(f"--app={url}")
             if wm_class:
                 cmd.append(f"--class={wm_class}")
-        elif self.kind == "firefox":
-            cmd.extend(["--new-window", url])
+        elif self.window_flag:
+            cmd.extend([self.window_flag, url])
         else:
+            # No windowed launch is available; at least open the page.
             cmd.append(url)
         return cmd
 
@@ -202,59 +287,498 @@ def _installed_flatpaks() -> set[str]:
     return set()
 
 
-def detect_browser(preferred: str = "auto") -> BrowserInfo:
-    """Detect the best installed browser for launching webapps."""
+def _find_browser_binary(name: str) -> str | None:
+    """Locate a browser binary from PATH or common Snap/local install prefixes."""
+    found = shutil.which(name)
+    if found:
+        return found
+    home = Path.home()
+    for candidate in (Path("/snap/bin") / name, home / ".local" / "bin" / name, Path("/usr/local/bin") / name):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def _desktop_application_dirs(env: Mapping[str, str] | None = None) -> list[Path]:
+    """XDG directories that may hold browser .desktop files (including Flatpak/Snap exports)."""
+    env = env if env is not None else os.environ
+    home = Path.home()
+    xdg_data_home = env.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data_home).expanduser() if xdg_data_home else home / ".local" / "share"
+    dirs = [base / "applications"]
+    data_dirs = env.get("XDG_DATA_DIRS", "").strip() or "/usr/local/share:/usr/share"
+    dirs.extend(Path(p).expanduser() / "applications" for p in data_dirs.split(os.pathsep) if p.strip())
+    dirs.extend(
+        [
+            home / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+            Path("/var/lib/flatpak/exports/share/applications"),
+            Path("/var/lib/snapd/desktop/applications"),
+        ]
+    )
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for directory in dirs:
+        if directory not in seen:
+            seen.add(directory)
+            unique.append(directory)
+    return unique
+
+
+def _find_desktop_file(desktop_id: str, env: Mapping[str, str] | None = None) -> Path | None:
+    name = desktop_id.strip()
+    if not name:
+        return None
+    if not name.endswith(".desktop"):
+        name = f"{name}.desktop"
+    for directory in _desktop_application_dirs(env):
+        candidate = directory / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _desktop_entry_fields(path: Path, section: str = "Desktop Entry") -> dict[str, str]:
+    fields: dict[str, str] = {}
+    current: str | None = None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return fields
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip()
+            continue
+        if current != section or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        fields.setdefault(key.strip(), value.strip())
+    return fields
+
+
+def _parse_desktop_exec(exec_value: str) -> list[str]:
+    """Turn a .desktop Exec= value into a plain argv (field codes and env wrappers removed)."""
+    try:
+        tokens = shlex.split(exec_value)
+    except ValueError:
+        tokens = exec_value.split()
+    argv: list[str] = []
+    for token in tokens:
+        if token in _DESKTOP_FIELD_CODES or re.fullmatch(r"@@[a-zA-Z]?", token):
+            continue
+        cleaned = token
+        for code in _DESKTOP_FIELD_CODES:
+            cleaned = cleaned.replace(code, "")
+        if cleaned:
+            argv.append(cleaned)
+    # `env VAR=value command ...` and leading VAR=value assignments are wrappers.
+    index = 0
+    while index < len(argv) and (argv[index] == "env" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", argv[index])):
+        index += 1
+    return argv[index:]
+
+
+def _window_browser_kind(name: str) -> str | None:
+    low = name.lower()
+    if any(
+        token in low
+        for token in ("chrome", "chromium", "brave", "microsoft-edge", "msedge", "vivaldi", "opera", "ungoogled")
+    ):
+        return "chromium"
+    if "firefox" in low:
+        return "firefox"
+    if low in {"epiphany", "epiphany-browser", "gnome-web"}:
+        return "epiphany"
+    return None
+
+
+def _browser_display_name(name: str, kind: str) -> str:
+    low = name.lower()
+    if kind == "firefox":
+        return "Firefox"
+    if kind == "epiphany":
+        return "GNOME Web"
+    if "ungoogled" in low:
+        return "Ungoogled Chromium"
+    for token, label in (
+        ("chrome", "Google Chrome"),
+        ("chromium", "Chromium"),
+        ("brave", "Brave"),
+        ("edge", "Microsoft Edge"),
+        ("vivaldi", "Vivaldi"),
+        ("opera", "Opera"),
+    ):
+        if token in low:
+            return label
+    return name
+
+
+def _flatpak_browser_info(app_id: str, argv_prefix: list[str]) -> BrowserInfo | None:
+    for apps, kind, app_flag in (
+        (_FLATPAK_CHROMIUM_APPS, "flatpak-chromium", True),
+        (_FLATPAK_FIREFOX_APPS, "flatpak-firefox", False),
+        (_FLATPAK_EPIPHANY_APPS, "flatpak-epiphany", False),
+    ):
+        for known_id, label in apps:
+            if app_id.lower() == known_id.lower():
+                return BrowserInfo(kind, argv_prefix[0], list(argv_prefix[1:]), app_flag, label)
+    return None
+
+
+def browser_from_argv(argv: list[str]) -> BrowserInfo | None:
+    """Classify a browser command line (for example from a .desktop Exec=)."""
+    if not argv:
+        return None
+    executable = argv[0]
+    name = Path(executable).name
+    if name.lower() == "flatpak":
+        try:
+            run_index = argv.index("run")
+        except ValueError:
+            return None
+        app_index: int | None = None
+        index = run_index + 1
+        while index < len(argv):
+            token = argv[index]
+            if token.startswith("-"):
+                if "=" not in token and token in _FLATPAK_OPTIONS_WITH_VALUE:
+                    index += 2
+                else:
+                    index += 1
+                continue
+            app_index = index
+            break
+        if app_index is None:
+            return None
+        flatpak_exe = executable
+        if not os.path.isabs(flatpak_exe):
+            flatpak_exe = shutil.which(executable) or flatpak_exe
+        return _flatpak_browser_info(argv[app_index], [flatpak_exe, *argv[1 : app_index + 1]])
+
+    kind = _window_browser_kind(name)
+    if kind is None:
+        return None
+    resolved = executable
+    if not os.path.isabs(resolved):
+        resolved = shutil.which(executable) or resolved
+    return BrowserInfo(kind, resolved, [], kind == "chromium", _browser_display_name(name, kind))
+
+
+def browser_from_desktop_file(path: Path) -> BrowserInfo | None:
+    """Build launch info for a browser .desktop entry (native, Flatpak, or Snap)."""
+    fields = _desktop_entry_fields(path)
+    exec_value = fields.get("Exec")
+    if not exec_value:
+        return None
+    info = browser_from_argv(_parse_desktop_exec(exec_value))
+    if info is None:
+        return None
+    display_name = fields.get("Name")
+    if display_name:
+        info = replace(info, display_name=display_name)
+    return info
+
+
+def _run_quiet(argv: list[str]) -> str | None:
+    try:
+        result = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    output = result.stdout.strip()
+    return output or None
+
+
+def xdg_default_browser_ids(env: Mapping[str, str] | None = None) -> list[str]:
+    """Desktop IDs reported as the session's default browser(s)."""
+    ids: list[str] = []
+    if shutil.which("xdg-settings"):
+        value = _run_quiet(["xdg-settings", "get", "default-web-browser"])
+        if value:
+            ids.append(value)
+    if shutil.which("xdg-mime"):
+        for mime in ("x-scheme-handler/https", "x-scheme-handler/http"):
+            value = _run_quiet(["xdg-mime", "query", "default", mime])
+            if value:
+                ids.append(value)
+    deduped: list[str] = []
+    for desktop_id in ids:
+        if desktop_id not in deduped:
+            deduped.append(desktop_id)
+    return deduped
+
+
+def detect_default_browser(env: Mapping[str, str] | None = None) -> BrowserInfo | None:
+    """Resolve the session's default browser so its existing profile and sign-ins are reused."""
+    for desktop_id in xdg_default_browser_ids(env):
+        path = _find_desktop_file(desktop_id, env)
+        if path is None:
+            continue
+        info = browser_from_desktop_file(path)
+        if info is not None:
+            return info
+    return None
+
+
+def _ini_sections(path: Path) -> dict[str, dict[str, str]]:
+    sections: dict[str, dict[str, str]] = {}
+    current: dict[str, str] | None = None
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return sections
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1].strip().lower(), {})
+            continue
+        if current is None or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        current[key.strip().lower()] = value.strip()
+    return sections
+
+
+def _firefox_profile_roots() -> list[Path]:
+    home = Path.home()
+    return [
+        home / ".mozilla" / "firefox",
+        home / ".config" / "mozilla" / "firefox",
+        home / ".var" / "app" / "org.mozilla.firefox" / ".mozilla" / "firefox",
+        home / ".var" / "app" / "org.mozilla.firefox" / ".config" / "mozilla" / "firefox",
+    ]
+
+
+def discover_firefox_profiles() -> dict[str, Path]:
+    """Map existing Firefox profile names to their profile directories."""
+    profiles: dict[str, Path] = {}
+    for root in _firefox_profile_roots():
+        ini = root / "profiles.ini"
+        if not ini.is_file():
+            continue
+        for section, values in _ini_sections(ini).items():
+            if not section.startswith("profile"):
+                continue
+            name = values.get("name")
+            path = values.get("path")
+            if not name or not path:
+                continue
+            profile_dir = Path(os.path.expanduser(path))
+            if not profile_dir.is_absolute():
+                profile_dir = root / profile_dir
+            profiles.setdefault(name, profile_dir)
+    return profiles
+
+
+def _chromium_user_data_dirs(browser: BrowserInfo | None = None) -> list[Path]:
+    home = Path.home()
+    dirs = [
+        home / ".config" / "google-chrome",
+        home / ".config" / "chromium",
+        home / ".config" / "brave-browser",
+        home / ".config" / "microsoft-edge",
+        home / ".config" / "vivaldi",
+        home / ".config" / "opera",
+    ]
+    if browser is not None and browser.kind == "flatpak-chromium" and browser.base_args:
+        app_id = browser.base_args[-1]
+        sandbox_config = home / ".var" / "app" / app_id / "config"
+        dirs.extend(
+            sandbox_config / name
+            for name in ("google-chrome", "chromium", "brave-browser", "microsoft-edge", "vivaldi", "opera")
+        )
+    return [d for d in dirs if d.is_dir()]
+
+
+def discover_chromium_profiles(browser: BrowserInfo | None = None) -> dict[str, Path]:
+    """Map existing Chromium profile directory names (Default, Profile 1, ...)."""
+    profiles: dict[str, Path] = {}
+    for root in _chromium_user_data_dirs(browser):
+        try:
+            children = list(root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.is_dir() and (child.name == "Default" or child.name.startswith("Profile ")):
+                profiles.setdefault(child.name, child)
+    return profiles
+
+
+def browser_profile_args(browser: BrowserInfo, profile: str | None) -> list[str]:
+    """Browser flags that select an existing profile; empty means the browser's default profile."""
+    raw = (profile or "").strip()
+    if not raw:
+        return []
+
+    is_path = raw.startswith("~") or os.sep in raw
+    if browser.kind in {"firefox", "flatpak-firefox"}:
+        if is_path:
+            profile_dir = Path(os.path.expanduser(raw)).resolve()
+            if not profile_dir.is_dir():
+                raise FileNotFoundError(f"Firefox profile directory not found: {profile_dir}")
+            return ["--profile", str(profile_dir)]
+        known = discover_firefox_profiles()
+        if known and raw not in known:
+            raise FileNotFoundError(
+                f"Unknown Firefox profile '{raw}'. Available profiles: {', '.join(sorted(known))}"
+            )
+        return ["-P", raw]
+
+    if browser.is_chromium:
+        if is_path:
+            user_data_dir = Path(os.path.expanduser(raw)).resolve()
+            if not user_data_dir.is_dir():
+                raise FileNotFoundError(f"Chromium user-data directory not found: {user_data_dir}")
+            return [f"--user-data-dir={user_data_dir}"]
+        known = discover_chromium_profiles(browser)
+        if known and raw not in known:
+            raise FileNotFoundError(
+                f"Unknown {browser.display_name} profile '{raw}'. "
+                f"Available profiles: {', '.join(sorted(known))}"
+            )
+        return [f"--profile-directory={raw}"]
+
+    raise ValueError(
+        f"{browser.display_name} cannot select an existing profile; "
+        "omit --browser-profile or choose Chrome/Chromium/Firefox"
+    )
+
+
+def _with_browser_profile(browser: BrowserInfo, profile: str | None) -> BrowserInfo:
+    args = browser_profile_args(browser, profile)
+    return replace(browser, profile_args=[*browser.profile_args, *args]) if args else browser
+
+
+def window_mode_description(browser: BrowserInfo | None) -> str:
+    """Human-readable description of how a webapp window will be opened."""
+    if browser is None:
+        return "dedicated browser window"
+    if browser.supports_app_flag:
+        return "dedicated app window"
+    if browser.kind in _WINDOWED_BROWSER_KINDS:
+        return "dedicated browser window"
+    return "existing browser tab (no dedicated-window support)"
+
+
+def detect_browser(
+    preferred: str = "auto",
+    *,
+    profile: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> BrowserInfo:
+    """Detect the browser used to open webapps in dedicated windows.
+
+    In ``auto`` mode the session's default browser wins, so the webapp reuses the
+    user's existing profile (cookies, sign-ins, extensions) instead of a fresh one.
+    Every returned browser is launched in its own window: ``--app`` for Chromium
+    families and ``--new-window`` for Firefox/GNOME Web.
+    """
+    env = env if env is not None else os.environ
     pref = preferred.strip()
     pref_lower = pref.lower()
 
     if pref_lower not in {"auto", ""}:
         if pref_lower == "xdg-open":
             xdg = shutil.which("xdg-open") or "xdg-open"
-            return BrowserInfo("xdg-open", xdg, [], False, "System Default (xdg-open)")
+            return _with_browser_profile(
+                BrowserInfo("xdg-open", xdg, [], False, "System Default (xdg-open)"), profile
+            )
         if pref_lower == "firefox":
-            ff = shutil.which("firefox")
-            if not ff:
-                raise FileNotFoundError("Firefox was requested but 'firefox' was not found in PATH")
-            return BrowserInfo("firefox", ff, [], False, "Firefox")
+            ff = _find_browser_binary("firefox") or _find_browser_binary("firefox-esr")
+            if ff:
+                return _with_browser_profile(BrowserInfo("firefox", ff, [], False, "Firefox"), profile)
+            flatpaks = _installed_flatpaks()
+            for app_id, label in _FLATPAK_FIREFOX_APPS:
+                if app_id in flatpaks:
+                    flatpak_bin = shutil.which("flatpak") or "flatpak"
+                    return _with_browser_profile(
+                        BrowserInfo("flatpak-firefox", flatpak_bin, ["run", app_id], False, label), profile
+                    )
+            raise FileNotFoundError("Firefox was requested but 'firefox' was not found in PATH")
 
         # Named chromium alias or explicit binary
         for bin_name, label in _CHROMIUM_BROWSERS:
-            if pref_lower in {bin_name, label.lower(), "chrome" if "chrome" in bin_name else ""}:
-                found = shutil.which(bin_name)
+            aliases = {bin_name, label.lower()}
+            if "chrome" in bin_name:
+                aliases.add("chrome")
+            if pref_lower in aliases:
+                found = _find_browser_binary(bin_name)
                 if found:
-                    return BrowserInfo("chromium", found, [], True, label)
+                    return _with_browser_profile(BrowserInfo("chromium", found, [], True, label), profile)
+
+        flatpaks = _installed_flatpaks()
+        flatpak_candidates = dict.fromkeys([pref, *_FLATPAK_BROWSER_ALIASES.get(pref_lower, [])])
+        for app_id in flatpak_candidates:
+            if app_id in flatpaks:
+                flatpak_bin = shutil.which("flatpak") or "flatpak"
+                info = _flatpak_browser_info(app_id, [flatpak_bin, "run", app_id])
+                if info is not None:
+                    return _with_browser_profile(info, profile)
 
         explicit = shutil.which(pref) or (pref if Path(os.path.expanduser(pref)).is_file() else None)
         if explicit:
-            low = Path(explicit).name.lower()
-            is_chrom = any(tok in low for tok in ("chrome", "chromium", "brave", "edge", "vivaldi", "opera"))
-            return BrowserInfo(
-                "chromium" if is_chrom else "custom",
-                explicit,
-                [],
-                is_chrom,
-                Path(explicit).name,
+            kind = _window_browser_kind(Path(explicit).name) or "custom"
+            return _with_browser_profile(
+                BrowserInfo(
+                    kind,
+                    explicit,
+                    [],
+                    kind == "chromium",
+                    _browser_display_name(Path(explicit).name, kind),
+                ),
+                profile,
             )
         raise FileNotFoundError(f"Requested browser not found: {preferred}")
 
+    # auto: the default browser carries the existing config, so it is preferred.
+    default_browser = detect_default_browser(env)
+    if default_browser is not None:
+        return _with_browser_profile(default_browser, profile)
+
     for bin_name, label in _CHROMIUM_BROWSERS:
-        found = shutil.which(bin_name)
+        found = _find_browser_binary(bin_name)
         if found:
-            return BrowserInfo("chromium", found, [], True, label)
+            return _with_browser_profile(BrowserInfo("chromium", found, [], True, label), profile)
 
     flatpaks = _installed_flatpaks()
+    flatpak_bin = shutil.which("flatpak") or "flatpak"
     if flatpaks:
-        flatpak_bin = shutil.which("flatpak") or "flatpak"
         for app_id, label in _FLATPAK_CHROMIUM_APPS:
             if app_id in flatpaks:
-                return BrowserInfo("flatpak-chromium", flatpak_bin, ["run", app_id], True, label)
+                return _with_browser_profile(
+                    BrowserInfo("flatpak-chromium", flatpak_bin, ["run", app_id], True, label), profile
+                )
 
-    ff = shutil.which("firefox")
+    ff = _find_browser_binary("firefox") or _find_browser_binary("firefox-esr")
     if ff:
-        return BrowserInfo("firefox", ff, [], False, "Firefox")
+        return _with_browser_profile(BrowserInfo("firefox", ff, [], False, "Firefox"), profile)
+
+    if flatpaks:
+        for app_id, label in _FLATPAK_FIREFOX_APPS:
+            if app_id in flatpaks:
+                return _with_browser_profile(
+                    BrowserInfo("flatpak-firefox", flatpak_bin, ["run", app_id], False, label), profile
+                )
+
+    for bin_name, label in _EPIPHANY_BROWSERS:
+        found = _find_browser_binary(bin_name)
+        if found:
+            return _with_browser_profile(BrowserInfo("epiphany", found, [], False, label), profile)
 
     xdg = shutil.which("xdg-open") or "xdg-open"
-    return BrowserInfo("xdg-open", xdg, [], False, "System Default (xdg-open)")
+    return _with_browser_profile(BrowserInfo("xdg-open", xdg, [], False, "System Default (xdg-open)"), profile)
 
 
 def _strip_npm_version(pkg_spec: str) -> str:
@@ -506,10 +1030,10 @@ def render_webapp_launcher(
     """Generate a self-contained Python launcher script for a command-backed webapp."""
     path_prefix = os.pathsep.join(extra_path_dirs or [])
     browser_cmd_prefix = (
-        [browser.executable, *browser.base_args] if browser else ["xdg-open"]
+        [browser.executable, *browser.base_args, *browser.profile_args] if browser else ["xdg-open"]
     )
-    browser_kind = browser.kind if browser else "xdg-open"
     supports_app_flag = bool(browser and browser.supports_app_flag)
+    window_flag = browser.window_flag if browser else None
 
     script = f'''#!/usr/bin/env python3
 """Auto-generated mkdesktop webapp launcher for {entry_id}."""
@@ -533,8 +1057,8 @@ EXPLICIT_URL = {explicit_url!r}
 WORKING_DIR = {str(working_dir) if working_dir else None!r}
 EXTRA_PATH = {path_prefix!r}
 BROWSER_PREFIX = {browser_cmd_prefix!r}
-BROWSER_KIND = {browser_kind!r}
 SUPPORTS_APP_FLAG = {supports_app_flag!r}
+BROWSER_WINDOW_FLAG = {window_flag!r}
 WM_CLASS = {wm_class!r}
 STARTUP_TIMEOUT = {startup_timeout!r}
 
@@ -574,8 +1098,8 @@ def _browser_cmd(url: str) -> list[str]:
         cmd.append(f"--app={{url}}")
         if WM_CLASS:
             cmd.append(f"--class={{WM_CLASS}}")
-    elif BROWSER_KIND == "firefox":
-        cmd.extend(["--new-window", url])
+    elif BROWSER_WINDOW_FLAG:
+        cmd.extend([BROWSER_WINDOW_FLAG, url])
     else:
         cmd.append(url)
     return cmd
