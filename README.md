@@ -23,6 +23,42 @@ A lightweight, zero-dependency Python CLI tool for creating Linux `.desktop` ent
 
 ## Installation
 
+Install with one command (no `sudo`, creates an isolated virtual environment):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/darkdevilxy/mkdesktop/main/install.sh | sh
+```
+
+The installer places the package in `~/.local/share/mkdesktop` and links the
+`mkdesktop` command into `~/.local/bin`. It uses Python 3.10+ and installs no
+runtime dependencies.
+
+Pin a specific branch, tag, or commit:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/darkdevilxy/mkdesktop/main/install.sh \
+  | MKDESKTOP_REF=v0.1.0 sh
+```
+
+Supported installer variables:
+
+| Variable            | Default                                  | Purpose                                      |
+| ------------------- | ---------------------------------------- | -------------------------------------------- |
+| `MKDESKTOP_REF`     | `main`                                   | Branch, tag, or commit to install            |
+| `MKDESKTOP_REPO`    | `darkdevilxy/mkdesktop`                  | GitHub repository                            |
+| `MKDESKTOP_PREFIX`  | `${XDG_DATA_HOME:-~/.local/share}/mkdesktop` | Installation directory                   |
+| `MKDESKTOP_BIN_DIR` | `~/.local/bin`                           | Where to create the `mkdesktop` symlink      |
+| `MKDESKTOP_PYTHON`  | `python3`                                | Python interpreter to use                    |
+| `MKDESKTOP_SOURCE`  | unset                                    | Install from a local directory/tarball/URL   |
+
+Uninstall:
+
+```bash
+rm -rf ~/.local/share/mkdesktop ~/.local/bin/mkdesktop
+```
+
+You can also install from a checkout:
+
 ```bash
 pip install --user -e .
 ```
@@ -32,6 +68,7 @@ Or run directly without installing:
 ```bash
 python3 -m mkdesktop.cli --help
 ```
+
 
 ## Quick Usage
 
