@@ -394,6 +394,102 @@ class WebAppTests(unittest.TestCase):
                 self.assertFalse(desktop_file.exists())
                 self.assertFalse(launcher_file.exists())
 
+    def test_designated_port_is_used_reclaimed_and_freed_on_close(self) -> None:
+        import socket
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "proj"
+            root.mkdir()
+
+            probe = socket.socket()
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            probe.close()
+
+            server_script = root / "fake_port_server.py"
+            server_script.write_text(
+                "import argparse, socket, time\n"
+                "ap = argparse.ArgumentParser()\n"
+                "ap.add_argument('--port', type=int)\n"
+                "ap.add_argument('subcommand', nargs='?')\n"
+                "args = ap.parse_args()\n"
+                "s = socket.socket()\n"
+                "s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                "s.bind(('127.0.0.1', args.port))\n"
+                "s.listen(5)\n"
+                "print(f'Web UI ready at http://127.0.0.1:{args.port}/app', flush=True)\n"
+                "time.sleep(60)\n",
+                encoding="utf-8",
+            )
+
+            url_record = root / "opened_url.txt"
+            fake_browser = root / "fake-chrome"
+            fake_browser.write_text(
+                f"#!{sys.executable}\n"
+                "import socket, sys, time\n"
+                "from urllib.parse import urlparse\n"
+                f"open({str(url_record)!r}, 'w').write(' '.join(sys.argv[1:]))\n"
+                "url = next(a[6:] for a in sys.argv[1:] if a.startswith('--app='))\n"
+                "parsed = urlparse(url)\n"
+                "conn = socket.create_connection((parsed.hostname, parsed.port), timeout=2)\n"
+                "time.sleep(3)\n"
+                "conn.close()\n",
+                encoding="utf-8",
+            )
+            fake_browser.chmod(0o755)
+
+            xdg_home = Path(tmp) / "xdg_data"
+            xdg_state = Path(tmp) / "xdg_state"
+            cmd_str = f"{sys.executable} {server_script} web"
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_DATA_HOME": str(xdg_home),
+                    "XDG_STATE_HOME": str(xdg_state),
+                    "XDG_CURRENT_DESKTOP": "GNOME",
+                    "XDG_SESSION_TYPE": "wayland",
+                },
+            ):
+                rc = main([
+                    "webapp",
+                    cmd_str,
+                    "--name",
+                    "Port Test",
+                    "--id",
+                    "port-test",
+                    "--root",
+                    str(root),
+                    "--browser",
+                    str(fake_browser),
+                    "--port",
+                    str(port),
+                    "--no-system-icons",
+                    "--startup-timeout",
+                    "10",
+                ])
+                self.assertEqual(rc, 0)
+
+                launcher_file = xdg_home / "mkdesktop" / "launchers" / "port-test.py"
+                content = launcher_file.read_text(encoding="utf-8")
+                self.assertIn(f"DESIGNATED_PORT = {port}", content)
+                self.assertIn("def _reclaim_port", content)
+                self.assertIn("def _wait_for_port_free", content)
+
+                env = os.environ.copy()
+                env["XDG_STATE_HOME"] = str(xdg_state)
+                res = subprocess.run([str(launcher_file)], env=env, timeout=25, check=False)
+                self.assertEqual(res.returncode, 0)
+
+                recorded = url_record.read_text(encoding="utf-8")
+                self.assertIn(f":{port}/app", recorded)
+
+                # The launcher must have stopped the server and released the port.
+                with self.assertRaises(OSError):
+                    socket.create_connection(("127.0.0.1", port), timeout=0.5)
+
 
 class BrowserWindowAndProfileTests(unittest.TestCase):
     def test_chromium_family_opens_dedicated_app_window(self) -> None:

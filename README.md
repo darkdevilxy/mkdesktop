@@ -17,6 +17,9 @@ A lightweight, zero-dependency Python CLI tool for creating Linux `.desktop` ent
    - Opens each URL/command webapp in its **own window**: Chromium-family browsers use `--app=URL` app windows, while Firefox/GNOME Web use `--new-window`.
    - Prefers the session's default browser so the webapp reuses the existing profile (cookies, sign-ins, extensions, passwords) instead of a throwaway one.
    - Detects native, Flatpak (Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Ungoogled Chromium, Firefox), and Snap browsers, and can target a specific existing profile with `--browser-profile`.
+5. **Predictable Local Server Lifecycle**
+   - `--port` pins a command-launched webapp to a designated local port, passes it to the command (`--port`, `{port}`, or `PORT`), and reclaims that port from a stale instance before starting.
+   - Closing the webapp window (or stopping the launcher with SIGTERM/SIGINT) terminates the whole server process group, freeing the port for the next launch.
 
 ## Installation
 
@@ -60,6 +63,9 @@ mkdesktop webapp https://chat.deepseek.com --name "DeepSeek" --fetch-icon
 # Open the webapp window with an existing browser profile (keeps cookies/sign-ins)
 mkdesktop webapp "npx @deepseek-ai/dsh web" --browser firefox --browser-profile default-release
 
+# Pin the local webapp server to a designated port (reclaimed on start, freed on exit)
+mkdesktop webapp "npx @deepseek-ai/dsh web" --name "DeepSeek Harness" --port 4317
+
 # Run a command-launched webapp inside a terminal window instead
 mkdesktop webapp "npx @deepseek-ai/dsh web" --mode terminal
 
@@ -88,3 +94,21 @@ Chromium-family browser or Firefox to get dedicated webapp windows.
 For command-launched webapps, the launcher discovers the URL from the command's output and
 opens it itself. Disable the app's own browser auto-open (for example `dsh web --no-open`)
 so it cannot add an extra tab to an existing window.
+
+## WebApp Server Lifecycle & Designated Ports
+
+Command-launched webapps run through a small generated launcher that owns the server process
+group. This keeps the local server and its port in sync with the visible webapp window:
+
+- **Designated port:** pass `--port 4317` to start the command on that fixed port. The launcher
+  sets `PORT=4317`, replaces an existing `--port`/`--port=...` argument (or a `{port}` token),
+  and otherwise appends `--port 4317`. If the command ignores the flag and prints a different
+  URL, mkdesktop logs a warning but still tracks the port the server actually chose.
+- **Clean startup:** before launching, the launcher stops any previous instance of the same
+  webapp and waits for the designated port to become free. A stale listener that clearly belongs
+  to this webapp is terminated; if an unrelated process still holds the port, startup is refused
+  instead of silently sharing it.
+- **Clean exit:** closing the webapp window (including browsers that hand the URL off to an
+  already-running browser process) stops the entire server process group with SIGTERM, escalating
+  to SIGKILL if needed. SIGTERM/SIGINT sent to the launcher does the same. The port is therefore
+  free for the next launch.

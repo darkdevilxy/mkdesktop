@@ -12,6 +12,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from string import Template
 from typing import Mapping
 from urllib.parse import urlparse
 
@@ -1015,29 +1016,31 @@ def fetch_url_favicon(url: str, dest_dir: Path, entry_id: str, timeout: float = 
     return None
 
 
-def render_webapp_launcher(
-    *,
-    entry_id: str,
-    cmd_argv: list[str],
-    mode: str,
-    browser: BrowserInfo | None,
-    explicit_url: str | None = None,
-    working_dir: Path | None = None,
-    extra_path_dirs: list[str] | None = None,
-    wm_class: str | None = None,
-    startup_timeout: float = 25.0,
-) -> str:
-    """Generate a self-contained Python launcher script for a command-backed webapp."""
-    path_prefix = os.pathsep.join(extra_path_dirs or [])
-    browser_cmd_prefix = (
-        [browser.executable, *browser.base_args, *browser.profile_args] if browser else ["xdg-open"]
-    )
-    supports_app_flag = bool(browser and browser.supports_app_flag)
-    window_flag = browser.window_flag if browser else None
+_GENERIC_RUNNER_NAMES = {
+    "npx-cli.js",
+    "npm-cli.js",
+    "npm",
+    "npx",
+    "pnpx",
+    "bunx",
+    "yarn",
+    "yarn.js",
+    "pnpm",
+    "pnpm.cjs",
+    "node",
+    "uvx",
+    "uv",
+    "python",
+    "python3",
+    "pipx",
+    "deno",
+    "bun",
+}
 
-    script = f'''#!/usr/bin/env python3
-"""Auto-generated mkdesktop webapp launcher for {entry_id}."""
+_WEBAPP_LAUNCHER_TEMPLATE = Template(r'''#!/usr/bin/env python3
+"""Auto-generated mkdesktop webapp launcher for $ENTRY_ID."""
 
+import json
 import os
 import re
 import shutil
@@ -1050,19 +1053,38 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
-ENTRY_ID = {entry_id!r}
-MODE = {mode!r}
-CMD_ARGV = {cmd_argv!r}
-EXPLICIT_URL = {explicit_url!r}
-WORKING_DIR = {str(working_dir) if working_dir else None!r}
-EXTRA_PATH = {path_prefix!r}
-BROWSER_PREFIX = {browser_cmd_prefix!r}
-SUPPORTS_APP_FLAG = {supports_app_flag!r}
-BROWSER_WINDOW_FLAG = {window_flag!r}
-WM_CLASS = {wm_class!r}
-STARTUP_TIMEOUT = {startup_timeout!r}
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Linux-only helper
+    fcntl = None
 
-URL_RE = re.compile(r"https?://(?:localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\]|\\[::\\]):(\\d+)(?:/[^\\s\\\"'<>\\)\\]]*)?")
+ENTRY_ID = $ENTRY_ID_REPR
+MODE = $MODE_REPR
+CMD_ARGV = $CMD_ARGV_REPR
+EXPLICIT_URL = $EXPLICIT_URL_REPR
+WORKING_DIR = $WORKING_DIR_REPR
+EXTRA_PATH = $EXTRA_PATH_REPR
+BROWSER_PREFIX = $BROWSER_PREFIX_REPR
+SUPPORTS_APP_FLAG = $SUPPORTS_APP_FLAG_REPR
+BROWSER_WINDOW_FLAG = $WINDOW_FLAG_REPR
+WM_CLASS = $WM_CLASS_REPR
+STARTUP_TIMEOUT = $STARTUP_TIMEOUT_REPR
+DESIGNATED_PORT = $DESIGNATED_PORT_REPR
+COMMAND_HINTS = $COMMAND_HINTS_REPR
+
+URL_RE = re.compile(r"https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d+)(?:/[^\s\"'<>\)\]]*)?")
+
+# Tunables (environment overrides are mainly useful for tests and debugging).
+POLL_INTERVAL = float(os.environ.get("MKDESKTOP_WEBAPP_POLL", "0.5"))
+BROWSER_HANDOFF_GRACE = float(os.environ.get("MKDESKTOP_WEBAPP_BROWSER_GRACE", "2.0"))
+CONNECTION_PERSIST = float(os.environ.get("MKDESKTOP_WEBAPP_CONNECTION_PERSIST", "4.0"))
+DISCONNECT_GRACE = float(os.environ.get("MKDESKTOP_WEBAPP_DISCONNECT_GRACE", "5.0"))
+PORT_FREE_TIMEOUT = float(os.environ.get("MKDESKTOP_WEBAPP_PORT_TIMEOUT", "6.0"))
+
+
+def _log_line(log, message: str) -> None:
+    log.write(message + "\n")
+    log.flush()
 
 
 def _prepare_env() -> dict[str, str]:
@@ -1071,7 +1093,38 @@ def _prepare_env() -> dict[str, str]:
     existing = env.get("PATH", "")
     merged = os.pathsep.join(dict.fromkeys([*parts, *(existing.split(os.pathsep) if existing else [])]))
     env["PATH"] = merged
+    if DESIGNATED_PORT is not None:
+        env["PORT"] = str(DESIGNATED_PORT)
     return env
+
+
+def _apply_designated_port(argv: list[str]) -> list[str]:
+    if DESIGNATED_PORT is None:
+        return argv
+    port = str(DESIGNATED_PORT)
+    result: list[str] = []
+    replaced = False
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if "{port}" in token:
+            result.append(token.replace("{port}", port))
+            replaced = True
+            index += 1
+        elif token == "--port" and index + 1 < len(argv):
+            result.extend([token, port])
+            replaced = True
+            index += 2
+        elif token.startswith("--port="):
+            result.append("--port=" + port)
+            replaced = True
+            index += 1
+        else:
+            result.append(token)
+            index += 1
+    if not replaced:
+        result.extend(["--port", port])
+    return result
 
 
 def _normalize_url(raw: str) -> str:
@@ -1079,10 +1132,26 @@ def _normalize_url(raw: str) -> str:
     return raw.rstrip(".,;:")
 
 
+def _url_port(url: str) -> int | None:
+    parsed = urlparse(url)
+    if parsed.port:
+        return parsed.port
+    if parsed.scheme == "https":
+        return 443
+    if parsed.scheme == "http":
+        return 80
+    return None
+
+
+def _loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
+
+
 def _port_open(url: str) -> bool:
     parsed = urlparse(url)
     host = parsed.hostname or "127.0.0.1"
-    if host in {{"0.0.0.0", "::"}}:
+    if host in {"0.0.0.0", "::"}:
         host = "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     try:
@@ -1095,9 +1164,9 @@ def _port_open(url: str) -> bool:
 def _browser_cmd(url: str) -> list[str]:
     cmd = list(BROWSER_PREFIX)
     if SUPPORTS_APP_FLAG:
-        cmd.append(f"--app={{url}}")
+        cmd.append(f"--app={url}")
         if WM_CLASS:
-            cmd.append(f"--class={{WM_CLASS}}")
+            cmd.append(f"--class={WM_CLASS}")
     elif BROWSER_WINDOW_FLAG:
         cmd.extend([BROWSER_WINDOW_FLAG, url])
     else:
@@ -1110,17 +1179,251 @@ def _terminate_tree(proc: subprocess.Popen) -> None:
         return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
-        proc.wait(timeout=2.0)
-    except Exception:
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _iter_proc_net(path: str):
+    try:
+        with open(path, "r", encoding="ascii", errors="replace") as handle:
+            lines = handle.readlines()[1:]
+    except OSError:
+        return
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 10:
+            continue
+        try:
+            local_port = int(fields[1].rsplit(":", 1)[1], 16)
+        except (IndexError, ValueError):
+            continue
+        yield local_port, fields[3], fields[9]
+
+
+def _port_is_listening(port: int) -> bool:
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for local_port, state, _inode in _iter_proc_net(table):
+            if local_port == port and state == "0A":
+                return True
+    return False
+
+
+def _established_connections(port: int) -> int:
+    count = 0
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for local_port, state, _inode in _iter_proc_net(table):
+            if local_port == port and state == "01":
+                count += 1
+    return count
+
+
+def _listener_pids(port: int) -> list[int]:
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        for local_port, state, inode in _iter_proc_net(table):
+            if local_port == port and state == "0A":
+                inodes.add(inode)
+    if not inodes:
+        return []
+    pids: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        fd_dir = f"/proc/{entry}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f"{fd_dir}/{fd}")
+            except OSError:
+                continue
+            if target.startswith("socket:[") and target[8:-1] in inodes:
+                pids.append(int(entry))
+                break
+    return pids
+
+
+def _proc_stat(pid: int) -> dict[str, str] | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    end = raw.rfind(")")
+    if end < 0:
+        return None
+    fields = raw[end + 2 :].split()
+    if len(fields) < 20:
+        return None
+    return {"state": fields[0], "ppid": fields[1], "pgrp": fields[2], "starttime": fields[19]}
+
+
+def _proc_cmdline(pid: int) -> list[str]:
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return []
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def _proc_group_members(pgid: int) -> list[int]:
+    members: list[int] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return members
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        stat = _proc_stat(int(entry))
+        if stat is not None and stat["pgrp"] == str(pgid):
+            members.append(int(entry))
+    return members
+
+
+def _pid_matches_hints(pid: int, hints: list[str]) -> bool:
+    if WORKING_DIR:
+        try:
+            if os.path.realpath(f"/proc/{pid}/cwd") == os.path.realpath(WORKING_DIR):
+                return True
+        except OSError:
+            pass
+    if not hints:
+        return False
+    joined = " ".join(_proc_cmdline(pid))
+    return any(hint in joined for hint in hints if hint)
+
+
+def _wait_for_port_free(port: int | None, timeout: float) -> bool:
+    if port is None:
+        return True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _port_is_listening(port):
+            return True
+        time.sleep(0.2)
+    return not _port_is_listening(port)
+
+
+def _read_state(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_state(path: Path, **updates) -> None:
+    data = _read_state(path)
+    data.update(updates)
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        pass
+
+
+def _remove_own_state(path: Path) -> None:
+    if _read_state(path).get("launcher_pid") == os.getpid():
+        try:
+            path.unlink()
         except OSError:
             pass
 
 
+def _reclaim_previous_instance(state_path: Path, log) -> None:
+    previous = _read_state(state_path)
+    if not previous:
+        return
+    launcher_path = str(Path(__file__).resolve())
+    old_launcher = previous.get("launcher_pid")
+    if isinstance(old_launcher, int) and old_launcher != os.getpid():
+        cmdline = _proc_cmdline(old_launcher)
+        if any(launcher_path == arg or launcher_path in arg for arg in cmdline):
+            _log_line(log, f"mkdesktop: replacing previous launcher pid {old_launcher}")
+            try:
+                os.kill(old_launcher, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                if _proc_stat(old_launcher) is None:
+                    break
+                time.sleep(0.1)
+            if _proc_stat(old_launcher) is not None:
+                try:
+                    os.kill(old_launcher, signal.SIGKILL)
+                except OSError:
+                    pass
+    old_server = previous.get("server_pid")
+    old_start = previous.get("server_start")
+    if isinstance(old_server, int):
+        stat = _proc_stat(old_server)
+        if stat is not None and old_start is not None and stat.get("starttime") == old_start:
+            _log_line(log, f"mkdesktop: stopping previous server group {old_server}")
+            try:
+                os.killpg(old_server, signal.SIGTERM)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline and _proc_group_members(old_server):
+                time.sleep(0.1)
+            if _proc_group_members(old_server):
+                try:
+                    os.killpg(old_server, signal.SIGKILL)
+                except OSError:
+                    pass
+
+
+def _reclaim_port(port: int, log) -> None:
+    if not COMMAND_HINTS:
+        return
+    pids = [pid for pid in _listener_pids(port) if _pid_matches_hints(pid, COMMAND_HINTS)]
+    if not pids:
+        return
+    _log_line(log, "mkdesktop: reclaiming port %d from pid(s) %s" % (port, ", ".join(str(pid) for pid in pids)))
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline and _port_is_listening(port):
+        time.sleep(0.1)
+    if _port_is_listening(port):
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
 def main() -> int:
     env = _prepare_env()
-    argv = list(CMD_ARGV)
+    argv = _apply_designated_port(list(CMD_ARGV))
     if not os.path.isabs(argv[0]):
         found = shutil.which(argv[0], path=env.get("PATH"))
         if found:
@@ -1134,25 +1437,53 @@ def main() -> int:
 
     state_home = Path(env.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "mkdesktop"
     state_home.mkdir(parents=True, exist_ok=True)
-    log_path = state_home / f"{{ENTRY_ID}}.log"
-
-    detected_url = EXPLICIT_URL
-    url_event = threading.Event()
-    if detected_url:
-        url_event.set()
+    log_path = state_home / f"{ENTRY_ID}.log"
+    state_path = state_home / f"{ENTRY_ID}.json"
+    lock_path = state_home / f"{ENTRY_ID}.lock"
 
     log_file = log_path.open("w", encoding="utf-8", errors="replace")
-    proc = subprocess.Popen(
-        argv,
-        cwd=WORKING_DIR,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        start_new_session=True,
-    )
+
+    lock_handle = lock_path.open("w")
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+
+    _reclaim_previous_instance(state_path, log_file)
+    if DESIGNATED_PORT is not None:
+        if not _wait_for_port_free(DESIGNATED_PORT, 0.5):
+            _reclaim_port(DESIGNATED_PORT, log_file)
+        if not _wait_for_port_free(DESIGNATED_PORT, PORT_FREE_TIMEOUT):
+            message = f"mkdesktop: port {DESIGNATED_PORT} is still in use; refusing to start"
+            _log_line(log_file, message)
+            print(message, file=sys.stderr)
+            lock_handle.close()
+            log_file.close()
+            return 1
+    _write_state(state_path, launcher_pid=os.getpid(), port=DESIGNATED_PORT, url=None)
+
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=WORKING_DIR,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        _log_line(log_file, f"mkdesktop: could not start webapp command: {exc}")
+        _remove_own_state(state_path)
+        lock_handle.close()
+        log_file.close()
+        return 1
+
+    stat = _proc_stat(proc.pid)
+    _write_state(state_path, server_pid=proc.pid, server_start=stat.get("starttime") if stat else None)
 
     def _pump_output() -> None:
         nonlocal detected_url
@@ -1161,54 +1492,193 @@ def main() -> int:
             log_file.write(line)
             log_file.flush()
             if not url_event.is_set():
-                m = URL_RE.search(line)
-                if m:
-                    detected_url = _normalize_url(m.group(0))
+                match = URL_RE.search(line)
+                if match:
+                    detected_url = _normalize_url(match.group(0))
                     url_event.set()
+
+    detected_url = EXPLICIT_URL
+    url_event = threading.Event()
+    if detected_url:
+        url_event.set()
 
     reader = threading.Thread(target=_pump_output, daemon=True)
     reader.start()
 
     def _on_signal(_signum: int, _frame) -> None:
         _terminate_tree(proc)
+        _remove_own_state(state_path)
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
-    browser_proc = None
+    if fcntl is not None:
+        try:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+    lock_handle.close()
+
+    browser_proc: subprocess.Popen | None = None
     browser_started_at = 0.0
     deadline = time.monotonic() + STARTUP_TIMEOUT
-
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            break
+            _log_line(log_file, "mkdesktop: webapp command exited before a URL appeared")
+            _remove_own_state(state_path)
+            log_file.close()
+            return proc.returncode or 0
         if url_event.is_set() and detected_url and _port_open(detected_url):
-            browser_cmd = _browser_cmd(detected_url)
-            browser_started_at = time.monotonic()
-            browser_proc = subprocess.Popen(browser_cmd, env=env, start_new_session=True)
+            try:
+                browser_started_at = time.monotonic()
+                browser_proc = subprocess.Popen(_browser_cmd(detected_url), env=env, start_new_session=True)
+            except OSError as exc:
+                _log_line(log_file, f"mkdesktop: could not start browser: {exc}")
+                _terminate_tree(proc)
+                _remove_own_state(state_path)
+                log_file.close()
+                return 1
+            _write_state(
+                state_path,
+                url=detected_url,
+                port=_url_port(detected_url),
+                browser=_browser_cmd(detected_url),
+            )
             break
         time.sleep(0.25)
+    else:
+        _log_line(log_file, "mkdesktop: timed out waiting for the webapp; stopping server")
+        _terminate_tree(proc)
+        _remove_own_state(state_path)
+        log_file.close()
+        return 1
+
+    if DESIGNATED_PORT is not None and detected_url and _url_port(detected_url) != DESIGNATED_PORT:
+        _log_line(
+            log_file,
+            f"mkdesktop: warning: webapp started on port {_url_port(detected_url)} "
+            f"instead of the designated port {DESIGNATED_PORT}",
+        )
+
+    server_port = _url_port(detected_url) if detected_url else DESIGNATED_PORT
+    monitor_connections = bool(
+        browser_proc is not None and detected_url and _loopback_url(detected_url) and server_port is not None
+    )
+    armed = False
+    present_since: float | None = None
+    last_present: float | None = None
+    handoff_logged = False
 
     try:
-        if browser_proc is not None:
-            b_rc = browser_proc.wait()
-            elapsed = time.monotonic() - browser_started_at
-            # If the browser window stayed open (>2s) and user closed it, shut down the local webapp server.
-            # If it exited immediately (<2s), it likely handed off to an existing browser session; keep server alive.
-            if elapsed >= 2.0 and b_rc == 0:
-                _terminate_tree(proc)
-                return 0
-        return proc.wait()
+        while True:
+            if proc.poll() is not None:
+                return proc.returncode or 0
+            now = time.monotonic()
+            if browser_proc is not None and browser_proc.poll() is not None:
+                returncode = browser_proc.returncode
+                elapsed = now - browser_started_at
+                if returncode not in (0, None):
+                    _log_line(log_file, f"mkdesktop: browser exited with status {returncode}; stopping server")
+                    _terminate_tree(proc)
+                    return 1
+                if elapsed >= BROWSER_HANDOFF_GRACE or not monitor_connections:
+                    _log_line(log_file, "mkdesktop: webapp window closed; stopping server")
+                    _terminate_tree(proc)
+                    return 0
+                if not handoff_logged:
+                    handoff_logged = True
+                    _log_line(log_file, "mkdesktop: browser handed off; watching the webapp page connection")
+                browser_proc = None
+            if monitor_connections and server_port is not None:
+                count = _established_connections(server_port)
+                if count > 0:
+                    if present_since is None:
+                        present_since = now
+                    last_present = now
+                    if not armed and now - present_since >= CONNECTION_PERSIST:
+                        armed = True
+                        _log_line(log_file, "mkdesktop: webapp page connected")
+                else:
+                    present_since = None
+                    if armed and last_present is not None and now - last_present >= DISCONNECT_GRACE:
+                        _log_line(log_file, "mkdesktop: webapp window closed; stopping server")
+                        _terminate_tree(proc)
+                        return 0
+            time.sleep(POLL_INTERVAL)
     finally:
         reader.join(timeout=0.5)
         log_file.close()
+        _remove_own_state(state_path)
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-'''
-    return script
+''')
+
+
+def _launcher_command_hints(cmd_argv: list[str]) -> list[str]:
+    """Return specific tokens used to recognise a stale server of this webapp."""
+    hints: list[str] = []
+    for token in cmd_argv:
+        if not token or token.startswith("-"):
+            continue
+        if token.startswith("@"):
+            hints.append(token)
+            stripped = _strip_npm_version(token)
+            if stripped != token:
+                hints.append(stripped)
+        elif os.path.isabs(token):
+            try:
+                if Path(token).is_file() and Path(token).name not in _GENERIC_RUNNER_NAMES:
+                    hints.append(token)
+            except OSError:
+                continue
+    unique: list[str] = []
+    for hint in hints:
+        if len(hint) < 6 or hint in unique:
+            continue
+        unique.append(hint)
+    return unique
+
+
+def render_webapp_launcher(
+    *,
+    entry_id: str,
+    cmd_argv: list[str],
+    mode: str,
+    browser: BrowserInfo | None,
+    explicit_url: str | None = None,
+    working_dir: Path | None = None,
+    extra_path_dirs: list[str] | None = None,
+    wm_class: str | None = None,
+    startup_timeout: float = 25.0,
+    port: int | None = None,
+) -> str:
+    """Generate a self-contained Python launcher script for a command-backed webapp."""
+    path_prefix = os.pathsep.join(extra_path_dirs or [])
+    browser_cmd_prefix = (
+        [browser.executable, *browser.base_args, *browser.profile_args] if browser else ["xdg-open"]
+    )
+    supports_app_flag = bool(browser and browser.supports_app_flag)
+    window_flag = browser.window_flag if browser else None
+
+    return _WEBAPP_LAUNCHER_TEMPLATE.substitute(
+        ENTRY_ID=entry_id,
+        ENTRY_ID_REPR=repr(entry_id),
+        MODE_REPR=repr(mode),
+        CMD_ARGV_REPR=repr(cmd_argv),
+        EXPLICIT_URL_REPR=repr(explicit_url),
+        WORKING_DIR_REPR=repr(str(working_dir) if working_dir else None),
+        EXTRA_PATH_REPR=repr(path_prefix),
+        BROWSER_PREFIX_REPR=repr(browser_cmd_prefix),
+        SUPPORTS_APP_FLAG_REPR=repr(supports_app_flag),
+        WINDOW_FLAG_REPR=repr(window_flag),
+        WM_CLASS_REPR=repr(wm_class),
+        STARTUP_TIMEOUT_REPR=repr(startup_timeout),
+        DESIGNATED_PORT_REPR=repr(port),
+        COMMAND_HINTS_REPR=repr(_launcher_command_hints(cmd_argv)),
+    )
 
 
 def write_webapp_launcher(
@@ -1223,6 +1693,7 @@ def write_webapp_launcher(
     extra_path_dirs: list[str] | None = None,
     wm_class: str | None = None,
     startup_timeout: float = 25.0,
+    port: int | None = None,
 ) -> Path:
     """Write and chmod +x the generated webapp launcher script."""
     l_dir = launchers_dir(scope=scope)
@@ -1238,6 +1709,7 @@ def write_webapp_launcher(
         extra_path_dirs=extra_path_dirs,
         wm_class=wm_class,
         startup_timeout=startup_timeout,
+        port=port,
     )
     script_path.write_text(content, encoding="utf-8")
     script_path.chmod(0o755)

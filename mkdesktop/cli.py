@@ -54,6 +54,16 @@ def _split_list_arg(raw: str | None) -> list[str]:
     return [part.strip() for part in raw.replace(",", ";").split(";") if part.strip()]
 
 
+def _port_number(raw: str) -> int:
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("port must be an integer") from exc
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
 def _collect_icons(
     inspection: BinaryInspection,
     de: DesktopEnvironment,
@@ -306,6 +316,7 @@ def _handle_create(args: argparse.Namespace) -> int:
             browser=getattr(args, "browser", "auto"),
             browser_profile=getattr(args, "browser_profile", None),
             startup_timeout=25.0,
+            port=getattr(args, "port", None),
             fetch_icon=False,
             name=args.name,
             id=args.id,
@@ -458,6 +469,9 @@ def _handle_webapp(args: argparse.Namespace) -> int:
     if not url and not command:
         raise ValueError("Provide a webapp URL, a command (e.g. 'npx @deepseek-ai/dsh web'), or --url / --command")
 
+    if args.port is not None and not command:
+        raise ValueError("--port is only supported for command-launched webapps (the local server)")
+
     de = detect_desktop_environment()
     working_dir = Path(args.working_dir).expanduser().resolve() if args.working_dir else None
     cmd_info = parse_webapp_command(command, working_dir=working_dir) if command else None
@@ -564,6 +578,8 @@ def _handle_webapp(args: argparse.Namespace) -> int:
         extra_lines.append(("Window", window_mode_description(browser)))
     if browser_profile:
         extra_lines.append(("Browser Profile", browser_profile))
+    if args.port:
+        extra_lines.append(("Designated Port", str(args.port)))
     if cmd_info:
         extra_lines.append(("Command", cmd_info.raw_command))
     if url:
@@ -585,6 +601,7 @@ def _handle_webapp(args: argparse.Namespace) -> int:
                     extra_path_dirs=cmd_info.extra_path_dirs,
                     wm_class=wm_class,
                     startup_timeout=args.startup_timeout,
+                    port=args.port,
                 )
             extra_lines.append(("Launcher", str(launcher_path)))
             exec_path = launcher_path
@@ -688,6 +705,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_create.add_argument("--exec-args", help="Extra arguments for Exec= (e.g. '%%F')")
     p_create.add_argument("--browser", default="auto", help="Browser for webapp targets (URL/command): auto, chrome, chromium, firefox, xdg-open, or path")
     p_create.add_argument("--browser-profile", help="Existing browser profile name or directory for webapp targets")
+    p_create.add_argument("--port", type=_port_number, help="Designated local port for command-launched webapps (freed on exit)")
     p_create.add_argument("--working-dir", help="Set Path= working directory")
     p_create.add_argument("--categories", default=None, help="Semicolon/comma-separated XDG Categories (default: Utility)")
     p_create.add_argument("--keywords", help="Semicolon/comma-separated Keywords")
@@ -714,6 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--browser", default="auto", help="Browser to use in app/url mode (auto, chrome, chromium, brave, edge, firefox, xdg-open, or path)")
     p_web.add_argument("--browser-profile", help="Existing browser profile name or directory to reuse (default: browser's default profile)")
     p_web.add_argument("--startup-timeout", type=float, default=25.0, help="Seconds to wait for command-launched server URL/port (default: 25.0)")
+    p_web.add_argument("--port", type=_port_number, help="Designated local port for the webapp server (freed when the window closes)")
     p_web.add_argument("--fetch-icon", action="store_true", help="Fetch favicon/apple-touch-icon from --url if no local/system icon matches")
     p_web.add_argument("--name", help="Display Name= in the desktop entry")
     p_web.add_argument("--id", help="Desktop file ID/basename (without .desktop)")
